@@ -68,8 +68,8 @@ jar {
             'Bundle-Vendor': 'nats.io',
             'Bundle-Description': 'Java Nats',
             'Bundle-DocURL': 'https://github.com/nats-io/nats.java',
-            // Public client API only. impl/support are javadoc-excluded internals.
-            'Export-Package': 'io.nats.client,io.nats.client.api,io.nats.service'
+            // Types in these packages appear in public signatures (Headers, Status).
+            'Export-Package': 'io.nats.client,io.nats.client.api,io.nats.client.impl,io.nats.client.support,io.nats.service'
     )
 }
 
