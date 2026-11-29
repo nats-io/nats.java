@@ -44,16 +44,17 @@ public class OsgiManifestTests {
             Set<String> exported = packageNames(exportPackage);
             assertTrue(exported.contains("io.nats.client"), "missing io.nats.client in " + exportPackage);
             assertTrue(exported.contains("io.nats.client.api"), "missing io.nats.client.api in " + exportPackage);
+            assertTrue(exported.contains("io.nats.client.impl"), "missing io.nats.client.impl in " + exportPackage);
+            assertTrue(exported.contains("io.nats.client.support"), "missing io.nats.client.support in " + exportPackage);
             assertTrue(exported.contains("io.nats.service"), "missing io.nats.service in " + exportPackage);
-            assertFalse(exported.contains("io.nats.client.impl"), "impl must stay private: " + exportPackage);
-            assertFalse(exported.contains("io.nats.client.support"), "support must stay private: " + exportPackage);
             assertFalse(exported.contains("io.nats.jnats"), "io.nats.jnats must stay private: " + exportPackage);
 
             String privatePackage = attrs.getValue("Private-Package");
             assertNotNull(privatePackage, "Private-Package header is missing");
             Set<String> priv = packageNames(privatePackage);
-            assertTrue(priv.contains("io.nats.client.impl"), "impl should remain Private-Package: " + privatePackage);
-            assertTrue(priv.contains("io.nats.client.support"), "support should remain Private-Package: " + privatePackage);
+            assertTrue(priv.contains("io.nats.jnats"), "io.nats.jnats should remain Private-Package: " + privatePackage);
+            assertFalse(priv.contains("io.nats.client.impl"), "impl should be exported, not private: " + privatePackage);
+            assertFalse(priv.contains("io.nats.client.support"), "support should be exported, not private: " + privatePackage);
         }
     }
 
