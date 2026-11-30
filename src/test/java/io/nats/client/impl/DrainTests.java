@@ -843,6 +843,45 @@ public class DrainTests {
         _testDrainEndsWhenTheConnectionCloses(Duration.ZERO, 2);
     }
 
+    // The timeout of a drain is one budget, counted from the drain() call: the initial flush waits for a reconnect
+    // here and uses part of it. The backlog takes longer than the budget, so the drain ends at the timeout with false;
+    // it does not run past the timeout, skip its last flush and report true.
+    @Test
+    public void testDrainTimeoutCountsFromTheDrainCall() throws Exception {
+        int port = NatsTestServer.nextPort();
+        NatsTestServer ts = new NatsTestServer(port, false);
+        try (Connection pub = Nats.connect(new Options.Builder().server(ts.getURI()).maxReconnects(0).build());
+             Connection subCon = Nats.connect(new Options.Builder().server(ts.getURI())
+                 .maxReconnects(-1).reconnectWait(Duration.ofMillis(100)).build())) {
+            subCon.createDispatcher(m -> sleep(100)).subscribe("drain.work");
+            subCon.flush(Duration.ofSeconds(2));
+            for (int i = 0; i < 70; i++) { // 7 seconds of handler work
+                pub.publish("drain.work", null);
+            }
+            pub.flush(Duration.ofSeconds(2));
+            sleep(300); // the backlog reaches subCon
+            ts.shutdown(true);
+
+            ExecutorService es = Executors.newSingleThreadExecutor();
+            try {
+                long start = System.nanoTime();
+                Future<CompletableFuture<Boolean>> call = es.submit(() -> subCon.drain(Duration.ofSeconds(5)));
+                sleep(3000);
+                ts = new NatsTestServer(port, false); // the initial flush completes after the reconnect
+                CompletableFuture<Boolean> tracker = call.get(10, TimeUnit.SECONDS);
+                assertFalse(tracker.get(10, TimeUnit.SECONDS));
+                long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+                assertTrue(elapsedMillis < 6000, "the drain ends at its timeout, took " + elapsedMillis + " ms");
+            }
+            finally {
+                es.shutdownNow();
+            }
+        }
+        finally {
+            ts.close();
+        }
+    }
+
     // drain() is called while the connection reconnects. The reconnect gives up, the connection closes, and the
     // initial flush of drain() fails then, instead of waiting for a connection that is never coming back.
     @Test
