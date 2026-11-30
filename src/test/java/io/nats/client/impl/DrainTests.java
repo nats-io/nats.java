@@ -15,8 +15,15 @@ package io.nats.client.impl;
 
 import io.nats.client.*;
 import io.nats.client.ConnectionListener.Events;
+import io.nats.client.api.AckPolicy;
+import io.nats.client.api.ConsumerConfiguration;
+import io.nats.client.api.ConsumerInfo;
+import io.nats.client.api.Placement;
+import io.nats.client.api.StorageType;
+import io.nats.client.api.StreamConfiguration;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.CompletableFuture;
@@ -942,6 +949,122 @@ public class DrainTests {
         }
         finally {
             ts.close();
+        }
+    }
+
+    // a server of a three server JetStream cluster, tagged drain-<name> so a stream can be placed on it
+    private static String[] jsClusterInserts(String cluster, String name, int listen, int route1, int route2) throws IOException {
+        return new String[]{
+            "jetstream {",
+            "    store_dir=" + tempJsStoreDir(),
+            "}",
+            "server_name=" + cluster + "_" + name,
+            "server_tags: [\"drain-" + name + "\"]",
+            "cluster {",
+            "  name: " + cluster,
+            "  listen: 127.0.0.1:" + listen,
+            "  routes: [",
+            "    nats-route://127.0.0.1:" + route1,
+            "    nats-route://127.0.0.1:" + route2,
+            "  ]",
+            "}"
+        };
+    }
+
+    private static ConsumerInfo consumerInfoOrNull(JetStreamManagement jsm, String stream, String durable) {
+        try {
+            return jsm.getConsumerInfo(stream, durable);
+        }
+        catch (Exception e) {
+            return null;
+        }
+    }
+
+    // The JetStream form of testDrainCompletesAfterReconnectToAnotherServer: the handlers acknowledge the messages of
+    // a push consumer. The stream and its consumer live on server B; the draining connection is on server A, which goes
+    // away during the drain. The connection reconnects to server B and every acknowledgement reaches the consumer:
+    // none is pending and none of the messages is delivered again.
+    // As in testDrainCompletesAfterReconnectToAnotherServer, the handlers wait until the connection has noticed the loss.
+    // An acknowledgement written in the moment between the server going away and the connection noticing is lost with
+    // the socket, and JetStream delivers its message again after the ack wait.
+    @Test
+    public void testDrainAcksJetStreamMessagesAfterReconnectToAnotherServer() throws Exception {
+        int portA = NatsTestServer.nextPort();
+        int portB = NatsTestServer.nextPort();
+        int portC = NatsTestServer.nextPort();
+        int listenA = NatsTestServer.nextPort();
+        int listenB = NatsTestServer.nextPort();
+        int listenC = NatsTestServer.nextPort();
+        String cluster = "drainjs_" + variant();
+        ListenerForTesting listener = new ListenerForTesting();
+        try (NatsTestServer tsA = new NatsTestServer(portA, false, true, null, jsClusterInserts(cluster, "a", listenA, listenB, listenC), null);
+             NatsTestServer tsB = new NatsTestServer(portB, false, true, null, jsClusterInserts(cluster, "b", listenB, listenA, listenC), null);
+             NatsTestServer tsC = new NatsTestServer(portC, false, true, null, jsClusterInserts(cluster, "c", listenC, listenA, listenB), null);
+             Connection ncB = Nats.connect(tsB.getURI());
+             Connection subCon = Nats.connect(new Options.Builder()
+                 .servers(new String[]{tsA.getURI(), tsB.getURI()}).noRandomize()
+                 .reconnectWait(Duration.ofMillis(100)).maxReconnects(10)
+                 .connectionListener(listener).errorListener(listener).build())) {
+            assertEquals(portA, subCon.getServerInfo().getPort());
+
+            String stream = "drainjs";
+            String subject = "drain.js";
+            String durable = "drainer";
+            JetStreamManagement jsm = ncB.jetStreamManagement();
+            StreamConfiguration sc = StreamConfiguration.builder().name(stream).subjects(subject)
+                .storageType(StorageType.Memory).replicas(1)
+                .placement(Placement.builder().tags("drain-b").build())
+                .build();
+            AtomicReference<Exception> streamError = new AtomicReference<>();
+            assertTrue(eventually(20000, () -> { // the cluster elects its JetStream leader first
+                try {
+                    jsm.addStream(sc);
+                    return true;
+                }
+                catch (Exception e) {
+                    streamError.set(e);
+                    return false;
+                }
+            }), "the stream is created, last error " + streamError.get());
+
+            int count = 20;
+            AtomicInteger handled = new AtomicInteger();
+            Dispatcher d = subCon.createDispatcher();
+            subCon.jetStream().subscribe(subject, d, m -> {
+                eventually(10000, () -> listener.getEventCount(Events.DISCONNECTED) > 0);
+                sleep(100);
+                handled.incrementAndGet();
+                m.ack();
+            }, false, PushSubscribeOptions.builder().durable(durable)
+                .configuration(ConsumerConfiguration.builder().ackPolicy(AckPolicy.Explicit)
+                    .ackWait(Duration.ofSeconds(30)).maxAckPending(1000).build())
+                .build());
+            subCon.flush(Duration.ofSeconds(2));
+
+            JetStream jsB = ncB.jetStream();
+            for (int i = 0; i < count; i++) {
+                jsB.publish(subject, null);
+            }
+            assertTrue(eventually(5000, () -> {
+                ConsumerInfo ci = consumerInfoOrNull(jsm, stream, durable);
+                return ci != null && ci.getDelivered().getConsumerSequence() == count;
+            }), "every message is delivered to subCon before the drain");
+
+            CompletableFuture<Boolean> tracker = subCon.drain(Duration.ofSeconds(15));
+            sleep(300);
+            tsA.shutdown(true);
+
+            assertTrue(tracker.get(20, TimeUnit.SECONDS), "the drain completes on the other server");
+            assertEquals(count, handled.get());
+            assertTrue(eventually(3000, () -> {
+                ConsumerInfo ci = consumerInfoOrNull(jsm, stream, durable);
+                return ci != null && ci.getNumAckPending() == 0 && ci.getAckFloor().getStreamSequence() == count;
+            }), "every acknowledgement reaches the consumer, " + consumerInfoOrNull(jsm, stream, durable));
+            ConsumerInfo ci = consumerInfoOrNull(jsm, stream, durable);
+            assertNotNull(ci);
+            assertEquals(0, ci.getRedelivered());
+            assertTrue(listener.getEventCount(Events.RECONNECTED) > 0);
+            assertSame(Connection.Status.CLOSED, subCon.getStatus());
         }
     }
 }
