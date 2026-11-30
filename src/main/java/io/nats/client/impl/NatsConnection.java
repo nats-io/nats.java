@@ -2850,7 +2850,9 @@ class NatsConnection implements Connection {
         }
 
         final CompletableFuture<Boolean> tracker = this.draining.get();
-        Instant start = Instant.now();
+        // one budget for the whole drain, counted from this call; -1 when the drain has no limit
+        final long startNanos = NatsSystemClock.nanoTime();
+        final long budgetNanos = (timeout == null || timeout.toNanos() <= 0) ? -1 : timeout.toNanos();
 
         // Don't include subscribers with dispatchers
         HashSet<NatsSubscription> pureSubscribers = new HashSet<>(this.subscribers.values());
@@ -2873,7 +2875,7 @@ class NatsConnection implements Connection {
         });
 
         try {
-            this.flush(timeout); // Flush and wait up to the timeout, if this fails, let the caller know
+            flushForDrain(startNanos, budgetNanos); // Flush and wait up to the timeout, if this fails, let the caller know
         } catch (Exception e) {
             this.close(false, false);
             throw e;
@@ -2884,11 +2886,9 @@ class NatsConnection implements Connection {
         // Wait for the timeout or all consumers are drained. A connection lost meanwhile reconnects and the drain goes
         // on; a connection that closes, because it could not reconnect, ends the drain.
         executor.submit(() -> {
+            boolean drained = false;
             try {
-                long timeoutNanos = (timeout == null || timeout.toNanos() <= 0)
-                    ? Long.MAX_VALUE : timeout.toNanos();
-                long startTime = System.nanoTime();
-                while (!isClosed() && NatsSystemClock.nanoTime() - startTime < timeoutNanos && !Thread.interrupted()) {
+                while (!isClosed() && !Thread.interrupted() && drainTimeLeftNanos(startNanos, budgetNanos) > 0) {
                     consumers.removeIf(NatsConsumer::isDrained);
                     if (consumers.isEmpty()) {
                         break;
@@ -2900,19 +2900,12 @@ class NatsConnection implements Connection {
                 // Stop publishing
                 this.blockPublishForDrain.set(true);
 
-                // One last flush
-                if (timeout == null || timeout.equals(Duration.ZERO)) {
-                    this.flush(Duration.ZERO);
-                } else {
-                    Instant now = Instant.now();
-                    Duration passed = Duration.between(start, now);
-                    Duration newTimeout = timeout.minus(passed);
-                    if (newTimeout.toNanos() > 0) {
-                        this.flush(newTimeout);
-                    }
+                // One last flush, so what the handlers published has reached the server before the close.
+                // Only a drain whose consumers all drained and whose last flush completed reports true.
+                if (consumers.isEmpty()) {
+                    flushForDrain(startNanos, budgetNanos);
+                    drained = true;
                 }
-                this.close(false, false); // close the connection after the last flush
-                tracker.complete(consumers.isEmpty());
             } catch (TimeoutException e) {
                 this.processException(e);
             } catch (InterruptedException e) {
@@ -2920,16 +2913,74 @@ class NatsConnection implements Connection {
                 Thread.currentThread().interrupt();
             } finally {
                 try {
-                    this.close(false, false);// close the connection after the last flush
+                    this.close(false, false); // close the connection after the last flush
                 } catch (InterruptedException e) {
                     processException(e);
                     Thread.currentThread().interrupt();
                 }
-                tracker.complete(false);
+                tracker.complete(drained);
             }
         });
 
         return tracker;
+    }
+
+    // The time left of a drain's budget, Long.MAX_VALUE when the drain has no limit (budgetNanos -1), 0 when it is spent
+    private static long drainTimeLeftNanos(long startNanos, long budgetNanos) {
+        if (budgetNanos < 0) {
+            return Long.MAX_VALUE;
+        }
+        return Math.max(0, budgetNanos - (NatsSystemClock.nanoTime() - startNanos));
+    }
+
+    // The drain's flushes. Each waits for the PONG of its PING within the drain's budget. A connection lost before
+    // the PONG arrives cancels the PONG (closeSocketImpl), and the PING is sent again once the connection is back, so
+    // a drain goes through a reconnect. The flush fails when the connection closes or the budget is spent.
+    // flush(Duration) is not used: it returns as if flushed when the connection is down at the PING, and a lost
+    // connection fails it.
+    private void flushForDrain(long startNanos, long budgetNanos) throws TimeoutException, InterruptedException {
+        while (true) {
+            long left = drainTimeLeftNanos(startNanos, budgetNanos);
+            if (left == 0) {
+                throw new TimeoutException("The drain timed out.");
+            }
+            waitForConnectOrClose(left == Long.MAX_VALUE ? Duration.ZERO : Duration.ofNanos(left)); // ZERO waits without limit
+            if (isClosed()) {
+                throw new TimeoutException("The connection closed during the drain.");
+            }
+
+            CompletableFuture<Boolean> pong = sendPing();
+            if (pong == null) {
+                // too many PINGs outstanding: sendPing reported a communication issue and the connection reconnects
+                //noinspection BusyWait
+                Thread.sleep(10);
+                continue;
+            }
+            try {
+                Boolean ponged;
+                if (budgetNanos < 0) {
+                    ponged = pong.get();
+                }
+                else {
+                    left = drainTimeLeftNanos(startNanos, budgetNanos);
+                    if (left == 0) {
+                        throw new TimeoutException("The drain timed out.");
+                    }
+                    ponged = pong.get(left, TimeUnit.NANOSECONDS);
+                }
+                if (Boolean.TRUE.equals(ponged)) {
+                    this.statistics.incrementFlushCounter();
+                    return;
+                }
+                // false: the connection was down when the PING was to be sent; wait for it again
+            }
+            catch (CancellationException e) {
+                // the connection was lost before the PONG arrived; wait for it again
+            }
+            catch (ExecutionException e) {
+                throw new TimeoutException(e.toString()); // the PING was not sent
+            }
+        }
     }
 
     // The errors that count toward the authorization abort; the javadoc of Options.Builder.ignoreAuthErrorAbort names
