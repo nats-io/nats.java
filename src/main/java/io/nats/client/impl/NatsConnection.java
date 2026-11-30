@@ -505,8 +505,10 @@ class NatsConnection implements Connection {
             return;
         }
 
+        // close(false, false), not close(): close() does nothing while the connection drains, and a connection that
+        // cannot reconnect must close, which also ends the drain
         if (options.getMaxReconnect() == 0) {
-            this.close();
+            this.close(false, false);
             return;
         }
 
@@ -517,7 +519,7 @@ class NatsConnection implements Connection {
         }
 
         if (!isConnected()) {
-            this.close();
+            this.close(false, false);
             return;
         }
 
@@ -1011,10 +1013,14 @@ class NatsConnection implements Connection {
 
     // Called from reader/writer thread
     protected void handleCommunicationIssue(Exception io) {
-        // If we are connecting or disconnecting, note exception and leave
+        // If we are connecting or disconnecting, note exception and leave.
+        // A draining connection is not left out: a connection lost during a drain disconnects and reconnects as any
+        // other, and the drain goes on over the new connection (reconnectImpl does not subscribe the drained consumers
+        // again). Ignoring the loss left the connection reporting CONNECTED over a dead socket, losing what the
+        // handlers published, and a drain without a timeout waited forever for its last flush.
         statusLock.lock();
         try {
-            if (this.connecting || this.disconnecting || this.status == Status.CLOSED || this.isDraining()) {
+            if (this.connecting || this.disconnecting || this.status == Status.CLOSED) {
                 this.exceptionDuringConnectChange = io;
                 CompletableFuture<Void> waitingFor = infoAfterPong;
                 if (waitingFor != null) {
@@ -1103,7 +1109,7 @@ class NatsConnection implements Connection {
             }
 
             if (isClosing()) { // isClosing() means we are in the close method or were asked to be
-                close();
+                close(false, false); // not close(), which does nothing while the connection drains
             }
             else if (wasConnected && tryReconnectIfConnected) {
                 reconnectImpl(); // call the impl here otherwise the tryingToConnect guard will block the behavior
@@ -2875,13 +2881,14 @@ class NatsConnection implements Connection {
 
         consumers.forEach(NatsConsumer::markUnsubedForDrain);
 
-        // Wait for the timeout or all consumers are drained
+        // Wait for the timeout or all consumers are drained. A connection lost meanwhile reconnects and the drain goes
+        // on; a connection that closes, because it could not reconnect, ends the drain.
         executor.submit(() -> {
             try {
                 long timeoutNanos = (timeout == null || timeout.toNanos() <= 0)
                     ? Long.MAX_VALUE : timeout.toNanos();
                 long startTime = System.nanoTime();
-                while (NatsSystemClock.nanoTime() - startTime < timeoutNanos && !Thread.interrupted()) {
+                while (!isClosed() && NatsSystemClock.nanoTime() - startTime < timeoutNanos && !Thread.interrupted()) {
                     consumers.removeIf(NatsConsumer::isDrained);
                     if (consumers.isEmpty()) {
                         break;

@@ -479,7 +479,13 @@ public interface Connection extends AutoCloseable {
      * needed by the application. The value of the future will be true if all the subscriptions
      * were drained in the timeout, and false otherwise. The future completes after the connection
      * is closed, so any connection handler notifications will happen before the future completes.
-     * 
+     * <p>
+     * If the connection is lost during the drain, it reconnects as it would without a drain, and the drain
+     * goes on over the new connection: the subscriptions being drained are not subscribed again, the messages
+     * already received are still processed, and what is published meanwhile is buffered, within the reconnect
+     * buffer size, and sent once the connection is back. If the connection closes instead, because reconnecting
+     * is disabled or gives up, the drain ends then and the future completes with false, whatever the timeout.
+     *
      * @param timeout The time to wait for the drain to succeed, pass 0 or null to wait
      *                    forever. Drain involves moving messages to and from the server
      *                    so a very short timeout is not recommended. If the timeout is reached before
