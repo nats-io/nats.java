@@ -110,6 +110,9 @@ class NatsConnection implements Connection {
     protected final AtomicReference<String> lastError;
     protected final AtomicReference<CompletableFuture<Boolean>> draining;
     protected final AtomicBoolean blockPublishForDrain;
+    // set, under the statusLock, when the connection is lost during a drain; it is not reconnected (see
+    // handleCommunicationIssue and drain)
+    protected volatile boolean lostDuringDrain;
     protected final AtomicBoolean tryingToConnect;
 
     // these are not final so they can be nullified on close
@@ -1013,11 +1016,8 @@ class NatsConnection implements Connection {
 
     // Called from reader/writer thread
     protected void handleCommunicationIssue(Exception io) {
-        // If we are connecting or disconnecting, note exception and leave.
-        // A draining connection is not left out: a connection lost during a drain disconnects and reconnects as any
-        // other, and the drain goes on over the new connection (reconnectImpl does not subscribe the drained consumers
-        // again). Ignoring the loss left the connection reporting CONNECTED over a dead socket, losing what the
-        // handlers published, and a drain without a timeout waited forever for its last flush.
+        boolean drainLoss = false;
+        // If we are connecting or disconnecting, note exception and leave
         statusLock.lock();
         try {
             if (this.connecting || this.disconnecting || this.status == Status.CLOSED) {
@@ -1036,6 +1036,21 @@ class NatsConnection implements Connection {
                 }
                 return;
             }
+
+            // A connection lost during a drain is not reconnected, as in the other NATS clients. Publishing stops at
+            // once, so a handler's publish throws instead of being queued on a dead connection; the socket is closed;
+            // the connection stays open, DISCONNECTED, while the drain hands the messages its consumers already
+            // received to the application, and then the drain closes it (see drain). Leaving the loss out, as this
+            // method once did for a draining connection, kept the connection CONNECTED over a dead socket.
+            if (isDraining()) {
+                if (this.status != Status.CONNECTED) {
+                    return; // lost already, or the reconnect of a drain called while reconnecting is in progress
+                }
+                drainLoss = true;
+                this.lostDuringDrain = true;
+                this.blockPublishForDrain.set(true);
+                statusChanged.signalAll(); // the initial flush of the drain may be waiting for a connection
+            }
         }
         finally {
             statusLock.unlock();
@@ -1048,12 +1063,13 @@ class NatsConnection implements Connection {
 
         // Spawn a thread so we don't have timing issues with
         // waiting on read/write threads
+        final boolean reconnect = !drainLoss;
         executor.submit(() -> {
             if (tryingToConnect.compareAndSet(false, true)) {
                 try {
                     // any issue that brings us here is pretty serious
                     // so we are comfortable forcing the close
-                    this.closeSocket(true, true);
+                    this.closeSocket(reconnect, true);
                 }
                 catch (InterruptedException e) {
                     processException(e);
@@ -2875,7 +2891,10 @@ class NatsConnection implements Connection {
         });
 
         try {
-            flushForDrain(startNanos, budgetNanos); // Flush and wait up to the timeout, if this fails, let the caller know
+            // Flush and wait up to the timeout, if this fails, let the caller know
+            if (!flushForDrain(startNanos, budgetNanos, true)) {
+                throw new TimeoutException("The initial flush of the drain did not complete.");
+            }
         } catch (Exception e) {
             this.close(false, false);
             tracker.complete(false); // a later drain() call returned this future, so it must not be left open
@@ -2884,8 +2903,9 @@ class NatsConnection implements Connection {
 
         consumers.forEach(NatsConsumer::markUnsubedForDrain);
 
-        // Wait for the timeout or all consumers are drained. A connection lost meanwhile reconnects and the drain goes
-        // on; a connection that closes, because it could not reconnect, ends the drain.
+        // Wait for the timeout or all consumers are drained. A connection lost meanwhile is not reconnected
+        // (handleCommunicationIssue): no message arrives any more, and the consumers hand over what they already
+        // received, so this wait goes on. A connection that closes ends the drain.
         executor.submit(() -> {
             boolean drained = false;
             try {
@@ -2904,11 +2924,11 @@ class NatsConnection implements Connection {
                 // One last flush, so what the handlers published has reached the server before the close.
                 // Only a drain whose consumers all drained and whose last flush completed reports true.
                 if (consumers.isEmpty()) {
-                    flushForDrain(startNanos, budgetNanos);
-                    drained = true;
+                    drained = flushForDrain(startNanos, budgetNanos, false);
+                    if (!drained) {
+                        this.processException(new TimeoutException("The last flush of the drain did not complete."));
+                    }
                 }
-            } catch (TimeoutException e) {
-                this.processException(e);
             } catch (InterruptedException e) {
                 this.processException(e);
                 Thread.currentThread().interrupt();
@@ -2934,52 +2954,51 @@ class NatsConnection implements Connection {
         return Math.max(0, budgetNanos - (NatsSystemClock.nanoTime() - startNanos));
     }
 
-    // The drain's flushes. Each waits for the PONG of its PING within the drain's budget. A connection lost before
-    // the PONG arrives cancels the PONG (closeSocketImpl), and the PING is sent again once the connection is back, so
-    // a drain goes through a reconnect. The flush fails when the connection closes or the budget is spent.
-    // flush(Duration) is not used: it returns as if flushed when the connection is down at the PING, and a lost
-    // connection fails it.
-    private void flushForDrain(long startNanos, long budgetNanos) throws TimeoutException, InterruptedException {
-        while (true) {
+    // how long the wait for the PONG of a drain's flush goes between looks at whether the connection was lost
+    private static final long DRAIN_PONG_CHECK_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
+
+    // A drain's flush: one attempt within the drain's budget, true only when the PONG of its PING arrived. It fails when
+    // the PING was not sent, when the connection is lost or closes before the PONG, and when the budget is spent.
+    // Only the initial flush waits for a connection (waitForConnection), for a drain called while the connection
+    // reconnects; a loss during the drain ends that wait, as no reconnect follows it. The last flush does not wait: a
+    // drain whose connection was lost cannot complete it.
+    // flush(Duration) is not used: it returns as if flushed when the PING was not sent.
+    private boolean flushForDrain(long startNanos, long budgetNanos, boolean waitForConnection) throws InterruptedException {
+        if (waitForConnection) {
             long left = drainTimeLeftNanos(startNanos, budgetNanos);
             if (left == 0) {
-                throw new TimeoutException("The drain timed out.");
+                return false;
             }
-            waitForConnectOrClose(left == Long.MAX_VALUE ? Duration.ZERO : Duration.ofNanos(left)); // ZERO waits without limit
-            if (isClosed()) {
-                throw new TimeoutException("The connection closed during the drain.");
-            }
+            // Duration.ZERO waits without limit
+            waitWhile(left == Long.MAX_VALUE ? Duration.ZERO : Duration.ofNanos(left),
+                (Void) -> !this.isConnected() && !this.isClosed() && !this.lostDuringDrain);
+        }
+        if (lostDuringDrain || !isConnected()) {
+            return false;
+        }
 
-            CompletableFuture<Boolean> pong = sendPing();
-            if (pong == null) {
-                // too many PINGs outstanding: sendPing reported a communication issue and the connection reconnects
-                //noinspection BusyWait
-                Thread.sleep(10);
-                continue;
-            }
+        CompletableFuture<Boolean> pong = sendPing();
+        if (pong == null) {
+            return false; // too many PINGs outstanding: sendPing reported it as a communication issue
+        }
+        while (true) {
+            long left = drainTimeLeftNanos(startNanos, budgetNanos);
             try {
-                Boolean ponged;
-                if (budgetNanos < 0) {
-                    ponged = pong.get();
-                }
-                else {
-                    left = drainTimeLeftNanos(startNanos, budgetNanos);
-                    if (left == 0) {
-                        throw new TimeoutException("The drain timed out.");
-                    }
-                    ponged = pong.get(left, TimeUnit.NANOSECONDS);
-                }
-                if (Boolean.TRUE.equals(ponged)) {
+                if (Boolean.TRUE.equals(pong.get(Math.min(left, DRAIN_PONG_CHECK_NANOS), TimeUnit.NANOSECONDS))) {
                     this.statistics.incrementFlushCounter();
-                    return;
+                    return true;
                 }
-                // false: the connection was down when the PING was to be sent; wait for it again
+                return false; // the connection was down when the PING was to be sent
             }
-            catch (CancellationException e) {
-                // the connection was lost before the PONG arrived; wait for it again
+            catch (TimeoutException e) {
+                // No PONG yet. A loss cancels the PONG when the socket is closed; the flag also ends the wait when that
+                // close was left to a reconnect that was still finishing (handleCommunicationIssue).
+                if (left == 0 || lostDuringDrain || isClosed()) {
+                    return false;
+                }
             }
-            catch (ExecutionException e) {
-                throw new TimeoutException(e.toString()); // the PING was not sent
+            catch (CancellationException | ExecutionException e) {
+                return false; // the connection was lost before the PONG, or the PING was not queued
             }
         }
     }
