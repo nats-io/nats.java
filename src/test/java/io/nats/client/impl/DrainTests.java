@@ -1110,6 +1110,127 @@ public class DrainTests {
         }
     }
 
+    // A drain whose connection closes while it waits for its consumers ends then with false, instead of waiting for
+    // consumers that can no longer drain: the dispatcher still holds messages its handler did not get to, and the
+    // subscription a message nobody read. The executor is the application's, so the close does not interrupt the
+    // drain's wait, as the shutdown of the connection's own executor would.
+    @Test
+    public void testDrainEndsWhenTheConnectionClosesWhileItWaitsForItsConsumers() throws Exception {
+        ExecutorService userExecutor = Executors.newCachedThreadPool();
+        CountDownLatch release = new CountDownLatch(1);
+        try (NatsTestServer ts = new NatsTestServer(false);
+             Connection pub = Nats.connect(ts.getURI());
+             NatsConnection subCon = (NatsConnection) Nats.connect(new Options.Builder().server(ts.getURI())
+                 .executor(userExecutor).build())) {
+            Subscription sub = subCon.subscribe("drain.unread");
+            Dispatcher d = subCon.createDispatcher(m -> await(release));
+            d.subscribe("drain.work");
+            subCon.flush(Duration.ofSeconds(2));
+            pub.publish("drain.unread", null);
+            for (int i = 0; i < 3; i++) {
+                pub.publish("drain.work", null);
+            }
+            pub.flush(Duration.ofSeconds(2));
+            assertTrue(eventually(5000, () -> sub.getPendingMessageCount() == 1 && d.getPendingMessageCount() == 2),
+                "the messages reach subCon");
+
+            CompletableFuture<Boolean> tracker = subCon.drain(Duration.ZERO);
+            subCon.close(false, false);
+
+            assertFalse(tracker.get(5, TimeUnit.SECONDS), "the drain ends with false when the connection closes");
+            assertSame(Connection.Status.CLOSED, subCon.getStatus());
+        }
+        finally {
+            release.countDown();
+            userExecutor.shutdownNow();
+        }
+    }
+
+    // A drain reports true only when its last flush completed. Here the server answers the PING of the drain's initial
+    // flush and no PING after it: the subscription drains at once, the last flush gets no PONG, and the drain ends at
+    // its timeout with false.
+    @Test
+    public void testDrainIsFalseWhenItsLastFlushGetsNoPong() throws Exception {
+        NatsServerProtocolMock.Customizer customizer = (ts, r, w) -> {
+            boolean unsubSeen = false;
+            boolean answer = true;
+            try {
+                String line;
+                while ((line = r.readLine()) != null) {
+                    if (line.startsWith("UNSUB")) {
+                        unsubSeen = true;
+                    }
+                    else if (line.startsWith("PING")) {
+                        if (answer) {
+                            w.write("PONG\r\n");
+                            w.flush();
+                        }
+                        answer = !unsubSeen; // the PING after the UNSUB is the drain's initial flush
+                    }
+                }
+            }
+            catch (IOException e) {
+                // the client closed the connection
+            }
+        };
+        try (NatsServerProtocolMock ts = new NatsServerProtocolMock(customizer);
+             Connection nc = Nats.connect(new Options.Builder().server(ts.getNatsLocalhostUri()).maxReconnects(0).build())) {
+            nc.subscribe("drain.work");
+            nc.flush(Duration.ofSeconds(2));
+
+            long start = System.nanoTime();
+            CompletableFuture<Boolean> tracker = nc.drain(Duration.ofSeconds(3));
+            assertFalse(tracker.get(10, TimeUnit.SECONDS), "the drain whose last flush got no PONG completes with false");
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertTrue(elapsedMillis >= 2000, "the last flush waits for its PONG within the timeout, took " + elapsedMillis + " ms");
+            assertSame(Connection.Status.CLOSED, nc.getStatus());
+        }
+    }
+
+    // The connection is lost after drain() started and before its initial flush: the server closes the connection when
+    // it reads the first UNSUB, while drain() is still queueing the UNSUBs of many subscriptions. No reconnect follows a
+    // loss during a drain, so the initial flush does not wait for one, even without a timeout: drain() closes the
+    // connection and throws a TimeoutException, and its future completes with false.
+    @Test
+    public void testDrainEndsWhenTheConnectionIsLostBeforeItsInitialFlush() throws Exception {
+        NatsServerProtocolMock.Customizer customizer = (ts, r, w) -> {
+            try {
+                String line;
+                while ((line = r.readLine()) != null) {
+                    if (line.startsWith("UNSUB")) {
+                        w.close(); // closes the socket
+                        return;
+                    }
+                    if (line.startsWith("PING")) {
+                        w.write("PONG\r\n");
+                        w.flush();
+                    }
+                }
+            }
+            catch (IOException e) {
+                // the client closed the connection
+            }
+        };
+        ExecutorService es = Executors.newSingleThreadExecutor();
+        try (NatsServerProtocolMock ts = new NatsServerProtocolMock(customizer);
+             NatsConnection nc = (NatsConnection) Nats.connect(new Options.Builder().server(ts.getNatsLocalhostUri())
+                 .maxReconnects(-1).maxMessagesInOutgoingQueue(1_000_000).build())) {
+            for (int i = 0; i < 20_000; i++) {
+                nc.subscribe("drain.work." + i);
+            }
+            nc.flush(Duration.ofSeconds(10));
+
+            Future<CompletableFuture<Boolean>> call = es.submit(() -> nc.drain(Duration.ZERO));
+            ExecutionException ee = assertThrows(ExecutionException.class, () -> call.get(10, TimeUnit.SECONDS));
+            assertInstanceOf(TimeoutException.class, ee.getCause());
+            assertFalse(nc.draining.get().get(5, TimeUnit.SECONDS), "the future completes with false");
+            assertSame(Connection.Status.CLOSED, nc.getStatus());
+        }
+        finally {
+            es.shutdownNow();
+        }
+    }
+
     // a server of a three server JetStream cluster, tagged drain-<name> so a stream can be placed on it
     private static String[] jsClusterInserts(String cluster, String name, int listen, int route1, int route2) throws IOException {
         return new String[]{
