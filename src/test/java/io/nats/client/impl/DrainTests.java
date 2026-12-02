@@ -961,6 +961,21 @@ public class DrainTests {
         }
     }
 
+    // A timeout too long to count in nanoseconds is a drain without a limit. Working the drain's budget out from it
+    // threw an ArithmeticException after the drain had started, which left the connection draining with its future open.
+    @Test
+    public void testDrainWithATimeoutTooLongForNanoseconds() throws Exception {
+        try (NatsTestServer ts = new NatsTestServer(false);
+             Connection nc = Nats.connect(ts.getURI())) {
+            nc.subscribe("drain.work");
+            nc.flush(Duration.ofSeconds(2));
+
+            CompletableFuture<Boolean> tracker = nc.drain(Duration.ofSeconds(Long.MAX_VALUE));
+            assertTrue(tracker.get(10, TimeUnit.SECONDS));
+            assertSame(Connection.Status.CLOSED, nc.getStatus());
+        }
+    }
+
     // drain() is called while the connection reconnects. The reconnect gives up, the connection closes, and the
     // initial flush of drain() fails then, instead of waiting for a connection that is never coming back.
     @Test
