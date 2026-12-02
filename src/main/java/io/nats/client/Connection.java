@@ -476,15 +476,19 @@ public interface Connection extends AutoCloseable {
      * The connection will try to let all messages be drained, but when the timeout is reached
      * the connection is closed and any outstanding dispatcher threads are interrupted.
      * A future allows this call to be treated as synchronous or asynchronous as
-     * needed by the application. The value of the future will be true if all the subscriptions
-     * were drained in the timeout, and false otherwise. The future completes after the connection
-     * is closed, so any connection handler notifications will happen before the future completes.
+     * needed by the application. The value of the future will be true only if all the subscriptions
+     * were drained and the last flush completed within the timeout, and false otherwise. The future completes
+     * after the connection is closed, so any connection handler notifications will happen before the future completes.
      * <p>
-     * If the connection is lost during the drain, it reconnects as it would without a drain, and the drain
-     * goes on over the new connection: the subscriptions being drained are not subscribed again, the messages
-     * already received are still processed, and what is published meanwhile is buffered, within the reconnect
-     * buffer size, and sent once the connection is back. If the connection closes instead, because reconnecting
-     * is disabled or gives up, the drain ends then and the future completes with false, whatever the timeout.
+     * A connection lost during the drain is not reconnected, whatever the reconnect options. Publishing stops at once:
+     * a publish, a JetStream acknowledgement included, throws an {@link IllegalStateException}. The messages already
+     * received are still handed to the message handlers, and returned by
+     * {@link Subscription#nextMessage(Duration) nextMessage}, within the timeout; then the connection is closed and
+     * the future completes with false, as the last flush cannot complete without a connection.
+     * If drain is called while the connection is reconnecting, the initial flush waits for the reconnect within the
+     * timeout, and the drain goes on over the new connection. If the connection closes or is lost before the initial
+     * flush completes, this method closes the connection and throws a TimeoutException; the messages already received
+     * are not delivered then.
      *
      * @param timeout The time to wait for the drain to succeed, pass 0 or null to wait
      *                    forever. Drain involves moving messages to and from the server
@@ -493,7 +497,8 @@ public interface Connection extends AutoCloseable {
      *                    loss.
      * @return A future that can be used to check if the drain has completed
      * @throws InterruptedException if the thread is interrupted
-     * @throws TimeoutException if the initial flush times out
+     * @throws TimeoutException if the initial flush does not complete within the timeout, or the connection closes or
+     *                          is lost before it does
      */
     @NonNull
     CompletableFuture<Boolean> drain(@Nullable Duration timeout) throws TimeoutException, InterruptedException;

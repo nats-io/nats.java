@@ -27,6 +27,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -749,105 +750,176 @@ public class DrainTests {
         return true;
     }
 
-    // The server of a draining connection goes away; a server in lame duck mode closes its clients the same way. The
-    // connection reconnects to the other server of the cluster and the drain goes on there: the drained subscription
-    // is not subscribed again, the messages already received are handled, and what their handlers publish reaches the
-    // cluster.
-    // The handlers wait until the connection has noticed the loss. What is written in the moment between the server
-    // going away and the connection noticing is lost with the socket, as on any connection, and the test would depend on
-    // whether a handler publishes in that moment.
+    // waits for the latch, so a handler can hold its dispatcher while more messages wait behind it
+    private static void await(CountDownLatch latch) {
+        try {
+            //noinspection ResultOfMethodCallIgnored
+            latch.await(30, TimeUnit.SECONDS);
+        }
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    // The server of a draining connection goes away while a handler is busy and more messages wait behind it; a server
+    // in lame duck mode closes its clients the same way. The connection is not reconnected, although another server of
+    // the cluster is up and reconnecting is not limited, as in the other NATS clients. Publishing stops at once, so what
+    // the handler publishes after the loss throws instead of being queued on a dead connection, and the messages already
+    // received are still handed to the handler. Then the connection closes and the drain completes with false: its last
+    // flush cannot complete without a connection.
     @Test
-    public void testDrainCompletesAfterReconnectToAnotherServer() throws Exception {
+    public void testDrainHandsReceivedMessagesToHandlersWhenTheConnectionIsLost() throws Exception {
         int portA = NatsTestServer.nextPort();
         int portB = NatsTestServer.nextPort();
         int clusterA = NatsTestServer.nextPort();
         int clusterB = NatsTestServer.nextPort();
         ListenerForTesting listener = new ListenerForTesting();
+        CountDownLatch lost = new CountDownLatch(1);
         try (NatsTestServer tsA = new NatsTestServer(PLAIN_CONF, clusterInserts(clusterA, clusterB), portA, false);
              NatsTestServer tsB = new NatsTestServer(PLAIN_CONF, clusterInserts(clusterB, clusterA), portB, false);
-             Connection observer = Nats.connect(tsB.getURI());
              Connection pub = Nats.connect(tsB.getURI());
              Connection subCon = Nats.connect(new Options.Builder()
                  .servers(new String[]{tsA.getURI(), tsB.getURI()}).noRandomize()
-                 .reconnectWait(Duration.ofMillis(100)).maxReconnects(10)
+                 .reconnectWait(Duration.ofMillis(100)).maxReconnects(-1)
                  .connectionListener(listener).errorListener(listener).build())) {
             assertEquals(portA, subCon.getServerInfo().getPort());
 
-            AtomicInteger acks = new AtomicInteger();
-            observer.createDispatcher(m -> acks.incrementAndGet()).subscribe("drain.acks");
-            observer.flush(Duration.ofSeconds(2));
-
-            AtomicInteger handled = new AtomicInteger();
-            subCon.createDispatcher(m -> {
-                eventually(10000, () -> listener.getEventCount(Events.DISCONNECTED) > 0);
-                sleep(100);
-                handled.incrementAndGet();
-                subCon.publish("drain.acks", null);
-            }).subscribe("drain.work");
-            subCon.flush(Duration.ofSeconds(2));
-            waitForRoute(subCon, observer);
-
             int count = 20;
+            AtomicInteger handled = new AtomicInteger();
+            AtomicInteger publishRefused = new AtomicInteger();
+            Dispatcher d = subCon.createDispatcher(m -> {
+                await(lost); // the first message holds the handler until the connection is lost
+                handled.incrementAndGet();
+                try {
+                    subCon.publish("drain.acks", null);
+                }
+                catch (IllegalStateException e) {
+                    publishRefused.incrementAndGet();
+                }
+            });
+            d.subscribe("drain.work");
+            subCon.flush(Duration.ofSeconds(2));
+            waitForRoute(subCon, pub);
+
             for (int i = 0; i < count; i++) {
                 pub.publish("drain.work", null);
             }
             pub.flush(Duration.ofSeconds(2));
-            sleep(300); // the backlog reaches subCon
+            assertTrue(eventually(5000, () -> d.getPendingMessageCount() == count - 1),
+                "one message in the handler and the others behind it, pending " + d.getPendingMessageCount());
 
-            CompletableFuture<Boolean> tracker = subCon.drain(Duration.ofSeconds(10));
-            sleep(300);
+            CompletableFuture<Boolean> tracker = subCon.drain(Duration.ofSeconds(20)); // returns after the initial flush
+            listener.prepForStatusChange(Events.DISCONNECTED);
             tsA.shutdown(true);
+            assertTrue(listener.waitForStatusChange(5, TimeUnit.SECONDS), "the connection notices the loss");
+            assertSame(Connection.Status.DISCONNECTED, subCon.getStatus(), "not closed while the handler has messages");
+            lost.countDown();
 
-            assertTrue(tracker.get(15, TimeUnit.SECONDS), "the drain completes on the other server");
-            assertEquals(count, handled.get());
-            assertTrue(eventually(2000, () -> acks.get() == count), "every ack reaches the cluster, got " + acks.get());
-            assertTrue(listener.getEventCount(Events.DISCONNECTED) > 0);
-            assertTrue(listener.getEventCount(Events.RECONNECTED) > 0);
+            assertFalse(tracker.get(15, TimeUnit.SECONDS), "the drain completes with false");
+            assertEquals(count, handled.get(), "every message received before the loss reaches the handler");
+            assertEquals(count, publishRefused.get(), "every publish after the loss throws");
+            assertEquals(0, listener.getEventCount(Events.RECONNECTED));
+            assertSame(Connection.Status.CLOSED, subCon.getStatus());
+        }
+        finally {
+            lost.countDown();
+        }
+    }
+
+    // The form of testDrainHandsReceivedMessagesToHandlersWhenTheConnectionIsLost for a subscription without a
+    // dispatcher: after the loss, nextMessage still returns the messages the subscription received, and the drain closes
+    // the connection once they are read, without waiting out its timeout for a reconnect.
+    @Test
+    public void testDrainHandsReceivedMessagesToNextMessageWhenTheConnectionIsLost() throws Exception {
+        ListenerForTesting listener = new ListenerForTesting();
+        try (NatsTestServer ts = new NatsTestServer(false);
+             Connection pub = Nats.connect(new Options.Builder().server(ts.getURI()).maxReconnects(0).build());
+             Connection subCon = Nats.connect(new Options.Builder().server(ts.getURI())
+                 .maxReconnects(-1).reconnectWait(Duration.ofMillis(100))
+                 .connectionListener(listener).errorListener(listener).build())) {
+            Subscription sub = subCon.subscribe("drain.work");
+            subCon.flush(Duration.ofSeconds(2));
+            int count = 10;
+            for (int i = 0; i < count; i++) {
+                pub.publish("drain.work", null);
+            }
+            pub.flush(Duration.ofSeconds(2));
+            assertTrue(eventually(5000, () -> sub.getPendingMessageCount() == count),
+                "every message reaches the subscription, pending " + sub.getPendingMessageCount());
+
+            long start = System.nanoTime();
+            CompletableFuture<Boolean> tracker = subCon.drain(Duration.ofSeconds(30)); // returns after the initial flush
+            listener.prepForStatusChange(Events.DISCONNECTED);
+            ts.shutdown(true);
+            assertTrue(listener.waitForStatusChange(5, TimeUnit.SECONDS), "the connection notices the loss");
+            assertSame(Connection.Status.DISCONNECTED, subCon.getStatus(), "not closed while messages are unread");
+            for (int i = 0; i < count; i++) {
+                assertNotNull(sub.nextMessage(Duration.ofSeconds(1)), "message " + i + " is returned after the loss");
+            }
+
+            assertFalse(tracker.get(10, TimeUnit.SECONDS), "the drain completes with false once the messages are read");
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertTrue(elapsedMillis < 20000, "the drain does not wait out its timeout, took " + elapsedMillis + " ms");
+            assertEquals(0, listener.getEventCount(Events.RECONNECTED));
             assertSame(Connection.Status.CLOSED, subCon.getStatus());
         }
     }
 
-    // The connection of a drain closes because it cannot reconnect. The drain ends then, with false, whatever its
-    // timeout, instead of waiting for messages it can no longer finish or for a PONG that cannot come.
-    private static void _testDrainEndsWhenTheConnectionCloses(Duration drainTimeout, int maxReconnects) throws Exception {
+    // The connection of a drain is lost while a handler is busy and messages wait behind it. Whatever the timeout and the
+    // reconnect options, the connection is not reconnected: the received messages are handled, then the connection
+    // closes and the drain ends with false, instead of waiting for a reconnect or for a PONG that cannot come.
+    private static void _testDrainEndsAfterTheConnectionIsLost(Duration drainTimeout, int maxReconnects) throws Exception {
         ListenerForTesting listener = new ListenerForTesting();
+        CountDownLatch lost = new CountDownLatch(1);
         try (NatsTestServer ts = new NatsTestServer(false);
              Connection pub = Nats.connect(new Options.Builder().server(ts.getURI()).maxReconnects(0).build());
              Connection subCon = Nats.connect(new Options.Builder().server(ts.getURI())
                  .maxReconnects(maxReconnects).reconnectWait(Duration.ofMillis(100))
                  .connectionListener(listener).errorListener(listener).build())) {
-            subCon.createDispatcher(m -> sleep(200)).subscribe("drain.work");
+            int count = 20;
+            AtomicInteger handled = new AtomicInteger();
+            Dispatcher d = subCon.createDispatcher(m -> {
+                await(lost);
+                handled.incrementAndGet();
+            });
+            d.subscribe("drain.work");
             subCon.flush(Duration.ofSeconds(2));
-            for (int i = 0; i < 40; i++) { // 8 seconds of handler work
+            for (int i = 0; i < count; i++) {
                 pub.publish("drain.work", null);
             }
             pub.flush(Duration.ofSeconds(2));
-            sleep(300); // the backlog reaches subCon
+            assertTrue(eventually(5000, () -> d.getPendingMessageCount() == count - 1),
+                "one message in the handler and the others behind it, pending " + d.getPendingMessageCount());
 
             CompletableFuture<Boolean> tracker = subCon.drain(drainTimeout);
-            sleep(500);
+            listener.prepForStatusChange(Events.DISCONNECTED);
             ts.shutdown(true);
+            assertTrue(listener.waitForStatusChange(5, TimeUnit.SECONDS), "the connection notices the loss");
+            lost.countDown();
 
-            assertFalse(tracker.get(5, TimeUnit.SECONDS), "the drain ends when the connection closes");
+            assertFalse(tracker.get(10, TimeUnit.SECONDS), "the drain ends with false once the messages are handled");
+            assertEquals(count, handled.get(), "every message received before the loss reaches the handler");
             assertSame(Connection.Status.CLOSED, subCon.getStatus());
-            assertTrue(listener.getEventCount(Events.DISCONNECTED) > 0);
+        }
+        finally {
+            lost.countDown();
         }
     }
 
     @Test
-    public void testDrainWithoutTimeoutEndsWhenTheConnectionCloses() throws Exception {
-        _testDrainEndsWhenTheConnectionCloses(Duration.ZERO, 0);
+    public void testDrainWithoutTimeoutEndsAfterTheConnectionIsLost() throws Exception {
+        _testDrainEndsAfterTheConnectionIsLost(Duration.ZERO, 0);
     }
 
     @Test
-    public void testDrainWithTimeoutEndsWhenTheConnectionCloses() throws Exception {
-        _testDrainEndsWhenTheConnectionCloses(Duration.ofSeconds(60), 0);
+    public void testDrainWithTimeoutEndsAfterTheConnectionIsLost() throws Exception {
+        _testDrainEndsAfterTheConnectionIsLost(Duration.ofSeconds(60), 0);
     }
 
-    // the connection is lost during the drain, tries to reconnect, and gives up
+    // with unlimited reconnects, a drain without a timeout whose server never comes back used to wait for ever
     @Test
-    public void testDrainWithoutTimeoutEndsWhenTheReconnectGivesUp() throws Exception {
-        _testDrainEndsWhenTheConnectionCloses(Duration.ZERO, 2);
+    public void testDrainWithoutTimeoutEndsAfterTheConnectionIsLostWithUnlimitedReconnects() throws Exception {
+        _testDrainEndsAfterTheConnectionIsLost(Duration.ZERO, -1);
     }
 
     // The timeout of a drain is one budget, counted from the drain() call: the initial flush waits for a reconnect
@@ -1012,15 +1084,13 @@ public class DrainTests {
         }
     }
 
-    // The JetStream form of testDrainCompletesAfterReconnectToAnotherServer: the handlers acknowledge the messages of
-    // a push consumer. The stream and its consumer live on server B; the draining connection is on server A, which goes
-    // away during the drain. The connection reconnects to server B and every acknowledgement reaches the consumer:
-    // none is pending and none of the messages is delivered again.
-    // As in testDrainCompletesAfterReconnectToAnotherServer, the handlers wait until the connection has noticed the loss.
-    // An acknowledgement written in the moment between the server going away and the connection noticing is lost with
-    // the socket, and JetStream delivers its message again after the ack wait.
+    // The JetStream form of testDrainHandsReceivedMessagesToHandlersWhenTheConnectionIsLost: the handler acknowledges the
+    // messages of a push consumer. The stream and its consumer live on server B; the draining connection is on server A,
+    // which goes away during the drain. The messages already received still reach the handler, but every ack() throws,
+    // so none of them is acknowledged: the consumer, seen from server B, still has every message pending, to be delivered
+    // again after the ack wait.
     @Test
-    public void testDrainAcksJetStreamMessagesAfterReconnectToAnotherServer() throws Exception {
+    public void testDrainDoesNotAckJetStreamMessagesWhenTheConnectionIsLost() throws Exception {
         int portA = NatsTestServer.nextPort();
         int portB = NatsTestServer.nextPort();
         int portC = NatsTestServer.nextPort();
@@ -1029,13 +1099,14 @@ public class DrainTests {
         int listenC = NatsTestServer.nextPort();
         String cluster = "drainjs_" + variant();
         ListenerForTesting listener = new ListenerForTesting();
+        CountDownLatch lost = new CountDownLatch(1);
         try (NatsTestServer tsA = new NatsTestServer(portA, false, true, null, jsClusterInserts(cluster, "a", listenA, listenB, listenC), null);
              NatsTestServer tsB = new NatsTestServer(portB, false, true, null, jsClusterInserts(cluster, "b", listenB, listenA, listenC), null);
              NatsTestServer tsC = new NatsTestServer(portC, false, true, null, jsClusterInserts(cluster, "c", listenC, listenA, listenB), null);
              Connection ncB = Nats.connect(tsB.getURI());
              Connection subCon = Nats.connect(new Options.Builder()
                  .servers(new String[]{tsA.getURI(), tsB.getURI()}).noRandomize()
-                 .reconnectWait(Duration.ofMillis(100)).maxReconnects(10)
+                 .reconnectWait(Duration.ofMillis(100)).maxReconnects(-1)
                  .connectionListener(listener).errorListener(listener).build())) {
             assertEquals(portA, subCon.getServerInfo().getPort());
 
@@ -1061,15 +1132,20 @@ public class DrainTests {
 
             int count = 20;
             AtomicInteger handled = new AtomicInteger();
+            AtomicInteger ackRefused = new AtomicInteger();
             Dispatcher d = subCon.createDispatcher();
             subCon.jetStream().subscribe(subject, d, m -> {
-                eventually(10000, () -> listener.getEventCount(Events.DISCONNECTED) > 0);
-                sleep(100);
+                await(lost); // the first message holds the handler until the connection is lost
                 handled.incrementAndGet();
-                m.ack();
+                try {
+                    m.ack();
+                }
+                catch (IllegalStateException e) {
+                    ackRefused.incrementAndGet();
+                }
             }, false, PushSubscribeOptions.builder().durable(durable)
                 .configuration(ConsumerConfiguration.builder().ackPolicy(AckPolicy.Explicit)
-                    .ackWait(Duration.ofSeconds(30)).maxAckPending(1000).build())
+                    .ackWait(Duration.ofSeconds(60)).maxAckPending(1000).build())
                 .build());
             subCon.flush(Duration.ofSeconds(2));
 
@@ -1077,26 +1153,31 @@ public class DrainTests {
             for (int i = 0; i < count; i++) {
                 jsB.publish(subject, null);
             }
-            assertTrue(eventually(5000, () -> {
-                ConsumerInfo ci = consumerInfoOrNull(jsm, stream, durable);
-                return ci != null && ci.getDelivered().getConsumerSequence() == count;
-            }), "every message is delivered to subCon before the drain");
+            assertTrue(eventually(5000, () -> d.getPendingMessageCount() == count - 1),
+                "one message in the handler and the others behind it, pending " + d.getPendingMessageCount());
 
-            CompletableFuture<Boolean> tracker = subCon.drain(Duration.ofSeconds(15));
-            sleep(300);
+            CompletableFuture<Boolean> tracker = subCon.drain(Duration.ofSeconds(20)); // returns after the initial flush
+            listener.prepForStatusChange(Events.DISCONNECTED);
             tsA.shutdown(true);
+            assertTrue(listener.waitForStatusChange(5, TimeUnit.SECONDS), "the connection notices the loss");
+            lost.countDown();
 
-            assertTrue(tracker.get(20, TimeUnit.SECONDS), "the drain completes on the other server");
-            assertEquals(count, handled.get());
-            assertTrue(eventually(3000, () -> {
-                ConsumerInfo ci = consumerInfoOrNull(jsm, stream, durable);
-                return ci != null && ci.getNumAckPending() == 0 && ci.getAckFloor().getStreamSequence() == count;
-            }), "every acknowledgement reaches the consumer, " + consumerInfoOrNull(jsm, stream, durable));
-            ConsumerInfo ci = consumerInfoOrNull(jsm, stream, durable);
-            assertNotNull(ci);
-            assertEquals(0, ci.getRedelivered());
-            assertTrue(listener.getEventCount(Events.RECONNECTED) > 0);
+            assertFalse(tracker.get(15, TimeUnit.SECONDS), "the drain completes with false");
+            assertEquals(count, handled.get(), "every message received before the loss reaches the handler");
+            assertEquals(count, ackRefused.get(), "every ack() after the loss throws");
+            assertEquals(0, listener.getEventCount(Events.RECONNECTED));
             assertSame(Connection.Status.CLOSED, subCon.getStatus());
+
+            AtomicReference<ConsumerInfo> info = new AtomicReference<>();
+            assertTrue(eventually(10000, () -> {
+                info.set(consumerInfoOrNull(jsm, stream, durable));
+                return info.get() != null;
+            }), "the consumer info is read from server B");
+            assertEquals(count, info.get().getNumAckPending(), "no message is acknowledged, " + info.get());
+            assertEquals(0, info.get().getAckFloor().getStreamSequence(), "no message is acknowledged, " + info.get());
+        }
+        finally {
+            lost.countDown();
         }
     }
 }
