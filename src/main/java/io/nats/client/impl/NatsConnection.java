@@ -2870,7 +2870,24 @@ class NatsConnection implements Connection {
         }
 
         final CompletableFuture<Boolean> tracker = this.draining.get();
+        try {
+            startDrain(tracker, startNanos, budgetNanos);
+        }
+        catch (Throwable t) {
+            // Whatever ends the drain before its background task takes over, from the UNSUBs to the submit of that
+            // task, closes the connection and completes the future with false: a later drain() call, and a
+            // subscription's or dispatcher's drain() during this one, returned that future, so it must not be left open
+            abortDrain(tracker, t);
+            throw t;
+        }
+        return tracker;
+    }
 
+    // The steps of a drain from the UNSUBs to the background task that waits for the consumers, closes the connection
+    // and completes the future. drain() closes the connection and completes the future when this throws.
+    private void startDrain(CompletableFuture<Boolean> tracker, long startNanos, long budgetNanos)
+        throws TimeoutException, InterruptedException
+    {
         // Don't include subscribers with dispatchers
         HashSet<NatsSubscription> pureSubscribers = new HashSet<>(this.subscribers.values());
         pureSubscribers.removeIf((s) -> s.getDispatcher() != null);
@@ -2891,15 +2908,9 @@ class NatsConnection implements Connection {
             cons.sendUnsubForDrain();
         });
 
-        try {
-            // Flush and wait up to the timeout, if this fails, let the caller know
-            if (!flushForDrain(startNanos, budgetNanos, true)) {
-                throw new TimeoutException("The initial flush of the drain did not complete.");
-            }
-        } catch (Exception e) {
-            this.close(false, false);
-            tracker.complete(false); // a later drain() call returned this future, so it must not be left open
-            throw e;
+        // Flush and wait up to the timeout, if this fails, let the caller know
+        if (!flushForDrain(startNanos, budgetNanos, true)) {
+            throw new TimeoutException("The initial flush of the drain did not complete.");
         }
 
         consumers.forEach(NatsConsumer::markUnsubedForDrain);
@@ -2933,18 +2944,36 @@ class NatsConnection implements Connection {
             } catch (InterruptedException e) {
                 this.processException(e);
                 Thread.currentThread().interrupt();
+            } catch (RuntimeException e) {
+                this.processException(e);
             } finally {
                 try {
                     this.close(false, false); // close the connection after the last flush
                 } catch (InterruptedException e) {
                     processException(e);
                     Thread.currentThread().interrupt();
+                } finally {
+                    tracker.complete(drained);
                 }
-                tracker.complete(drained);
             }
         });
+    }
 
-        return tracker;
+    // Ends a drain that failed before its background task took over: closes the connection and completes the future with
+    // false. A failure of the close is added to the drain's failure, which the caller still gets.
+    private void abortDrain(CompletableFuture<Boolean> tracker, Throwable failure) {
+        try {
+            this.close(false, false);
+        }
+        catch (Exception e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            failure.addSuppressed(e);
+        }
+        finally {
+            tracker.complete(false);
+        }
     }
 
     // The budget of a drain in nanoseconds, -1 when it has no limit: a timeout that is null, zero or negative, and one
