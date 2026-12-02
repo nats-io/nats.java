@@ -2878,6 +2878,7 @@ class NatsConnection implements Connection {
             flushForDrain(startNanos, budgetNanos); // Flush and wait up to the timeout, if this fails, let the caller know
         } catch (Exception e) {
             this.close(false, false);
+            tracker.complete(false); // a later drain() call returned this future, so it must not be left open
             throw e;
         }
 

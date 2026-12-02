@@ -918,6 +918,38 @@ public class DrainTests {
         }
     }
 
+    // A second drain() during the first returns the first's future. When the initial flush of the first fails, that
+    // future completes with false, so the second caller is not left waiting on it.
+    @Test
+    public void testDrainFutureCompletesWhenTheInitialFlushFails() throws Exception {
+        ListenerForTesting listener = new ListenerForTesting();
+        try (NatsTestServer ts = new NatsTestServer(false);
+             NatsConnection subCon = (NatsConnection) Nats.connect(new Options.Builder().server(ts.getURI())
+                 .maxReconnects(3).reconnectWait(Duration.ofMillis(200))
+                 .connectionListener(listener).errorListener(listener).build())) {
+            subCon.subscribe("drain.work");
+            subCon.flush(Duration.ofSeconds(2));
+
+            listener.prepForStatusChange(Events.DISCONNECTED);
+            ts.shutdown(true);
+            assertTrue(listener.waitForStatusChange(5, TimeUnit.SECONDS));
+
+            ExecutorService es = Executors.newSingleThreadExecutor();
+            try {
+                Future<?> first = es.submit(() -> subCon.drain(Duration.ZERO));
+                assertTrue(eventually(5000, subCon::isDraining), "the first drain started");
+                CompletableFuture<Boolean> second = subCon.drain(Duration.ZERO);
+
+                ExecutionException ee = assertThrows(ExecutionException.class, () -> first.get(10, TimeUnit.SECONDS));
+                assertInstanceOf(TimeoutException.class, ee.getCause());
+                assertFalse(second.get(5, TimeUnit.SECONDS), "the second caller's future completes with false");
+            }
+            finally {
+                es.shutdownNow();
+            }
+        }
+    }
+
     // drain() is called while the connection reconnects, and the server comes back. The drain completes on the new
     // connection.
     @Test
