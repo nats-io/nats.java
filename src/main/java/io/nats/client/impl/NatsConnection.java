@@ -2855,6 +2855,10 @@ class NatsConnection implements Connection {
             throw new IllegalStateException("A connection can't be drained during close.");
         }
 
+        // one budget for the whole drain, counted from this call, worked out before the drain starts
+        final long startNanos = NatsSystemClock.nanoTime();
+        final long budgetNanos = drainBudgetNanos(timeout);
+
         this.statusLock.lock();
         try {
             if (isDraining()) {
@@ -2866,9 +2870,6 @@ class NatsConnection implements Connection {
         }
 
         final CompletableFuture<Boolean> tracker = this.draining.get();
-        // one budget for the whole drain, counted from this call; -1 when the drain has no limit
-        final long startNanos = NatsSystemClock.nanoTime();
-        final long budgetNanos = (timeout == null || timeout.toNanos() <= 0) ? -1 : timeout.toNanos();
 
         // Don't include subscribers with dispatchers
         HashSet<NatsSubscription> pureSubscribers = new HashSet<>(this.subscribers.values());
@@ -2944,6 +2945,20 @@ class NatsConnection implements Connection {
         });
 
         return tracker;
+    }
+
+    // The budget of a drain in nanoseconds, -1 when it has no limit: a timeout that is null, zero or negative, and one
+    // too long to count in nanoseconds, which is over 292 years
+    private static long drainBudgetNanos(@Nullable Duration timeout) {
+        if (timeout == null || timeout.isZero() || timeout.isNegative()) {
+            return -1;
+        }
+        try {
+            return timeout.toNanos();
+        }
+        catch (ArithmeticException e) {
+            return -1;
+        }
     }
 
     // The time left of a drain's budget, Long.MAX_VALUE when the drain has no limit (budgetNanos -1), 0 when it is spent
