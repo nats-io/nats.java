@@ -17,10 +17,11 @@
 
 1. [**Java API Docs**](https://javadoc.io/doc/io.nats/jnats/latest/index.html) - the latest Java API docs.
 1. [**NATS by Example**](https://natsbyexample.com) is an evolving collection of runnable, cross-client reference examples for NATS.
-1. The [**examples directory**](https://github.com/nats-io/nats.java/tree/main/src/examples/java/io/nats/examples) covers basic api use.
+1. The [**examples directory**](examples/src/main/java/io/nats/examples) covers basic API use.
 1. The [**Java Nats Examples**](https://github.com/nats-io/java-nats-examples) GitHub repo, a collection of simple use case examples.
 
 ## Table of Contents
+
 * [Important](#important)
 * [Client and Orbit](#client-and-orbit)
 * [Simplification](#simplification)
@@ -61,21 +62,21 @@ opinionated abstractions without dragging the core API along for the ride.
 
 ### Core client (`nats.java`)
 
-- Direct API over Core NATS and JetStream as exposed by `nats-server`.
-- Lightweight, unopinionated, performance-oriented.
-- API surface kept in **parity** with other official NATS clients
+* Direct API over Core NATS and JetStream as exposed by `nats-server`.
+* Lightweight, unopinionated, performance-oriented.
+* API surface kept in **parity** with other official NATS clients
   (Rust, Go, .NET, JS, Python, C). A feature shipped here should look
   the same shape everywhere.
-- Stable, conservative versioning. Breaking changes are rare and deliberate.
+* Stable, conservative versioning. Breaking changes are rare and deliberate.
 
 ### Orbit (`orbit.java`)
 
-- Higher-level, opinionated abstractions built **on top of** the core client.
-- Per-artifact versioning, so an experimental utility can iterate
+* Higher-level, opinionated abstractions built **on top of** the core client.
+* Per-artifact versioning, so an experimental utility can iterate
   without bumping every other piece.
-- Free to be language-specific: a Java-idiomatic API does not need to match
+* Free to be language-specific: a Java-idiomatic API does not need to match
   the equivalent in other languages.
-- May lag, omit, or extend cross-client parity items.
+* May lag, omit, or extend cross-client parity items.
 
 ### What goes where?
 
@@ -119,7 +120,7 @@ opinionated abstractions without dragging the core API along for the ride.
 
 ## Simplification
 
-There is a new simplified api that makes working with streams and consumers well, simpler! Simplification is released as of 2.16.14.
+There is a new simplified API that makes working with streams and consumers much simpler! Simplification is released as of 2.16.14.
 
 Check out the examples:
 
@@ -133,54 +134,57 @@ Check out the examples:
 ## Consumer Info Calls
 
 From JetStreamManagement:
+
 ```java
 ConsumerInfo getConsumerInfo(String streamName, String consumerName) throws IOException, JetStreamApiException;
 ```
 
-We've seen this api get used to track consumers in order to execute business logic and to understand the state of the system.
+We've seen this API get used to track consumers in order to execute business logic and to understand the state of the system.
 When there are not that many consumers and the system is not that busy, this is fine, but as the number of consumers grow,
-this call become expensive in time and resources for the server to resolve.
+this call becomes expensive in time and resources for the server to resolve.
 
 We suggest that whenever possible, use metadata from a message for that particular consumer
-since it often already contains the needed information and does not require a server call. 
+since it often already contains the needed information and does not require a server call.
 You can bubble this information up as you need.
 
 ## Service Framework
 
 The service API allows you to easily build NATS services. The Service Framework is released as of 2.16.14
 
-The Services Framework introduces a higher-level API for implementing services with NATS. NATS has always been a strong technology on which to build services, 
+The Services Framework introduces a higher-level API for implementing services with NATS. NATS has always been a strong technology on which to build services,
 as they are straightforward to write, are location and DNS independent, and can be scaled up or down by simply adding or removing instances of the service.
 
-The Services Framework further streamlines their development by providing observability and standardization. 
+The Services Framework further streamlines their development by providing observability and standardization.
 The Service Framework allows your services to be discovered and queried for status without additional work.
 
 Check out the [ServiceExample](src/examples/java/io/nats/examples/service/ServiceExample.java)
 
 ## Subject Validation
-Subject validation is changed as of 2.25.1. Up until now, subject validation has been strict.
+
+Subject validation changed as of 2.25.1. Up until now, subject validation has been strict.
 This means that when subjects were presented for instance in publish or subscribe calls,
 strict validation was applied. While this is great for some use cases, for instance when
 giving the ability of an application user to set a subject, it's generally not necessary.
-And in that case, you may want to validate the subject as you would to prevent a sql injection.
+And in that case, you may want to validate the subject as you would to prevent SQL injection.
 If you tightly control your subjects, you may prefer no validation at all.
 
-Options now specifies lenient validation by default and gives you the ability 
+Options now specify lenient validation by default and gives you the ability
 to set the validation to none or strict if that makes sense for your application.
 This can be accomplished with Options.Builder methods:
 
-```
+```java
 public Builder noSubjectValidation();
 public Builder strictSubjectValidation();
 ```
 
-of via properties
-```
+or via properties
+
+```properties
 noSubjectValidation=true
 strictSubjectValidation=true
 ```
 
-Behavior and Benchmark over 37 million passes...
+Behavior and Benchmark results over 37 million iterations
 
 | Type     | Millis Total | Nanos Per | Behavior                                                                    |
 |----------|-------------:|----------:|-----------------------------------------------------------------------------|
@@ -215,7 +219,7 @@ rather than shrinking the general `executor`.
 
 ### Version 2.27.0 Hostname Verification On By Default
 
-Starting with 2.27.0, the client checks that the certificate a server presents was issued for the host in the url you connect with. Before 2.27.0 it did not: any certificate your trust store accepted was accepted for any host, and `opentls` accepted any certificate at all. The check applies to every TLS connection, including `opentls`, and to servers the client discovers from the cluster, not only the ones in your options.
+Starting with 2.27.0, the client checks that the certificate a server presents was issued for the host in the URL you connect to. Before 2.27.0 it did not: any certificate your trust store accepted was accepted for any host, and `opentls` accepted any certificate at all. The check applies to every TLS connection, including `opentls`, and to servers the client discovers from the cluster, not only the ones in your options.
 
 When the certificate does not name the host, the connection fails and the error names the host it was looking for, for example `No subject alternative names matching IP address 10.0.0.5 found`.
 
@@ -223,19 +227,19 @@ You are not affected if you do not use TLS, or if you connect by a name, such as
 
 You are affected if:
 
-1. You connect by ip address, such as `tls://10.0.0.5:4222`, and the certificate does not list that ip address as a subject alternative name. Certificates issued for a hostname usually do not.
+1. You connect by ip address, such as `tls://10.0.0.5:4222`, and the certificate does not list that IP address as a subject alternative name. Certificates issued for a hostname usually do not.
 2. You connect by a name the certificate does not carry: a load balancer or proxy address, an internal alias, or a Kubernetes service name, in front of servers whose certificate names something else.
-3. You use `opentls` or a trust-all context against a certificate that does not name the host you connect with. The common case is development against a self-signed certificate for `localhost` while connecting by `127.0.0.1`, or the other way round.
+3. You use `opentls` or a trust-all context against a certificate that does not name the host you connect to. The common case is development against a self-signed certificate for `localhost` while connecting by `127.0.0.1`, or the other way round.
 4. Your cluster advertises its servers by ip address and each server has its own certificate for its own name. Reconnects to the advertised ips are checked against the name you connected with.
 5. You supply your own `SSLContext`. The check applies to it too, unless your trust manager is an `X509ExtendedTrustManager`, which is left to do its own identity check.
 
-To check a certificate, list its subject alternative names and compare them with the host in your url:
+To check a certificate, list its subject alternative names and compare them with the host in your URL:
 
-```
+```bash
 openssl x509 -in server.pem -noout -ext subjectAltName
 ```
 
-If you are affected, set `tlsServerName` on the options builder, or the `io.nats.client.tls.server.name` property, to a name the certificates carry, connect by a name the certificate carries, or reissue the certificate with the names and ip addresses you connect with. For a cluster that advertises ips, set `client_advertise` on the servers so they advertise hostnames instead.
+If you are affected, set `tlsServerName` on the options builder, or the `io.nats.client.tls.server.name` property, to a name the certificates carry, connect by a name the certificate carries, or reissue the certificate with the names and ip addresses you connect to. For a cluster that advertises IP addresses, set `client_advertise` on the servers so they advertise hostnames instead.
 
 To keep the old behavior, call `tlsVerifyHostname(false)` on the options builder, or set the property `io.nats.client.tls.verify.hostname=false`. This removes the proof that the server is the one named in the url, so treat it as a development setting, not a fix. The full rules are in [TLS configuration](docs/TLS_CONFIGURATION.md).
 
@@ -244,7 +248,7 @@ To keep the old behavior, call `tlsVerifyHostname(false)` on the options builder
 The same release changes what the client does with the servers a cluster advertises in `connect_urls`, and how it reconnects. The full list, with the behavior before and after each change and the option that restores the old one, is in [RELEASE_NOTES_ADR40.md](RELEASE_NOTES_ADR40.md). The ones most likely to reach you:
 
 1. A discovered server is a `host:port` entry dialed with the transport and the TLS of the server that reported it. A custom `ServerPool` receives `host:port` only and takes the scheme from the `origin` argument.
-2. If you connect by ip address to a cluster that advertises ip addresses, set `tlsVerifyDiscoveredByIp()` or `tlsServerName`; without one of them the discovered servers are skipped and reported, and there is no failover.
+2. If you connect by IP address to a cluster that advertises IP addresses, set `tlsVerifyDiscoveredByIp()` or `tlsServerName`; without one of them the discovered servers are skipped and reported, and there is no failover.
 3. `maxReconnects` now holds during an outage in which the servers keep naming each other; before, the reconnect went on without end.
 4. The addresses of one hostname share one connection timeout per attempt; before, each address had its own.
 5. TLS 1.2 is the floor on every connection; a server that offers only TLS 1.0 or 1.1 fails.
@@ -261,9 +265,10 @@ the cause, so you can tell a real timeout apart from a reconnect, a permissions 
 the subject.
 
 It applies to both request styles:
-- **JetStream** requests (publish, stream/consumer management) throw a `RequestFailureException` in
+
+* **JetStream** requests (publish, stream/consumer management) throw a `RequestFailureException` in
   place of the generic `IOException("Timeout or no response waiting for NATS JetStream server")`.
-- **Core** `Connection.request(...)` returns a `RequestFailureMessage` (which *is* a `Message`) instead
+* **Core** `Connection.request(...)` returns a `RequestFailureMessage` (which *is* a `Message`) instead
   of `null`, which you can inspect for the same detail.
 
 The option is off by default; existing behavior is unchanged unless you enable in the connection options.
@@ -303,26 +308,27 @@ The two paths are distinct: a JetStream request **throws** `RequestFailureExcept
 
 ### Version 2.21.2
 
-Starting with 2.21.2 snapshots, the project has been migrated to Sonatype's Maven Central Repository. 
+Starting with 2.21.2 snapshots, the project has been migrated to Sonatype's Maven Central Repository.
 Releases will still propagate to Maven Central as usual, but releases that are just published and not yet propagated,
-and `-SNAPSHOTS` are available at a different urls. 
-See [Using Gradle](#using-gradle) or [Using Maven](#using-maven) for more information
+and `-SNAPSHOTS` are available at different URLs.
+See [Using Gradle](#using-gradle) or [Using Maven](#using-maven) for more information.
 
 ### Version 2.18.0 (AKA 2.17.7)
 
-2.18.0 attempts to start us on the road to proper [Semantic Version (semver)](https://semver.org/). 
-In the last few patch releases, there were technically things that should cause a minor version bump, 
+2.18.0 attempts to start us on the road to proper [Semantic Version (SemVer)](https://semver.org/).
+In the last few patch releases, there were technically things that should cause a minor version bump,
 but were numbered as a patch.
 
-Even if just one api is newly added, semver requires that we bump the minor version. The `forceReconnect` api
-is an example of one api being added to the Connection interface. It should have resulted in a minor version bump.
+Even if just one API is newly added, semver requires that we bump the minor version. The `forceReconnect` API
+is an example of one API being added to the Connection interface. It should have resulted in a minor version bump.
 
-Going forward, when a release contains only bug fixes, it's appropriate to simply bump the patch. 
-But if an api is added, even one, then the minor version will be bumped.
+Going forward, when a release contains only bug fixes, it's appropriate to simply bump the patch.
+But if an API is added, even one, then the minor version will be bumped.
 
 #### Force Reconnect
 
-There is are new `Connection` interface apis:
+There are new `Connection` interface APIs:
+
 * `void forceReconnect() throws IOException, InterruptedException;`
 * `void forceReconnect(ForceReconnectOptions options) throws IOException, InterruptedException;`
 
@@ -330,18 +336,19 @@ If you call `forceReconnect`, your connection will be immediately closed and the
 
 #### Reverse Proxy Support
 
-This version supports connecting to a reverse proxy securely while the proxy connects to the server insecurely. 
+This version supports connecting to a reverse proxy securely while the proxy connects to the server insecurely.
 See the [Reverse Proxy Section](#reverse-proxy) for more details.
 
 ### Version 2.17.4 Core Improvements
 
-This release was full of core improvements which improve the use of more asynchronous behaviors including
+This release introduced several core improvements that support the use of more asynchronous behaviors including
+
 * removing use of `synchronized` in favor of `ReentrantLock`
 * The ability to have a dispatcher use an executor to dispatch listener event messages instead of the dispatcher thread blocking to deliver the event.
 
 ### Version 2.17.3 Socket Write Timeout
 
-The client, unless overridden, uses a java.net.Socket for connections. 
+The client, unless overridden, uses a java.net.Socket for connections.
 This java.net.Socket implementation does not support a write timeout, so writing data to the socket is a blocking call.
 
 Under some conditions it will block indefinitely, freezing that connection on the client.
@@ -352,20 +359,20 @@ It's rare, but it does happen.
 
 To address this, we now monitor socket writes to ensure they complete within a timeout.
 The timeout is configurable in Options via the builder and `socketWriteTimeout(duration|milliseconds)`.
-The default is 1 minute if you don't set it. 
+The default is 1 minute if you don't set it.
 You can turn the watching off by setting a null duration or 0 milliseconds.
 
-When the watcher is turned on, a background task watches the write operations and makes sure they complete within the timeout. 
+When the watcher is turned on, a background task watches the write operations and makes sure they complete within the timeout.
 If a write operation fails to complete, the task tells the connection to close the socket, which triggers the retry logic.
-There may still be messages in the output queue, and messages that were in transit are in an unknown state. 
-Handling disconnections and output queue is left for another discussion.
+There may still be messages in the output queue, and messages that were in transit are in an unknown state.
+Handling disconnections and output queue are left for another discussion.
 
 ### Version Notes for older releases
 See [Version Notes](#version-notes)
 
 ## Installation
 
-The java-nats client is provided in a single jar file, with a single external dependency for the encryption in NKey support. 
+The java NATS client is provided in a single jar file, with a single external dependency for the encryption in NKey support.
 See [Building From Source](#building-from-source) for details on building the library.
 
 > **Note on crypto provider:** That external dependency is BouncyCastle (`org.bouncycastle:bcprov-lts8on`), declared as an `api` dependency so it is exported transitively. Maven and Gradle resolve it onto your classpath automatically. Two things to watch for when you assemble the classpath yourself: with plain `java`/`javac` you must add the BouncyCastle jar manually (no dependency resolution happens); and because `bcprov-lts8on` is a *signed* jar, bundling it into a fat/uber jar invalidates its signature and the JVM rejects it with `SecurityException: Invalid signature file digest` — strip the `META-INF/*.SF`, `*.DSA`, and `*.RSA` entries when shading, or run from the classpath instead.
@@ -378,7 +385,7 @@ The examples are available at [jnats-2.27.0-examples.jar](https://search.maven.o
 
 ### Using Gradle
 
-The NATS client is available in the Maven central repository, and can be imported as a standard dependency in your `build.gradle` file:
+The NATS client is available in the Maven Central repository, and can be imported as a standard dependency in your `build.gradle` file:
 
 ```groovy
 dependencies {
@@ -397,7 +404,7 @@ repositories {
 }
 ```
 
-If you need a snapshot version, you must add the url for the snapshots and change your dependency.
+If you need a snapshot version, you must add the URL for snapshots and change your dependency.
 
 ```groovy
 repositories {
@@ -424,7 +431,7 @@ The NATS client is available on the Maven Central Repository and can be imported
 </dependency>
 ```
 
-If you need the absolute latest, before it propagates to maven central, you can use the repository:
+If you need the absolute latest, before it propagates to Maven Central, you can use the repository:
 
 ```xml
 <repositories>
@@ -460,42 +467,43 @@ If you need a snapshot version, you must enable snapshots and change your depend
 
 ### Integration with GraalVM
 
-On GraalVM for JDK 21 and later, a native image of an application that uses this library builds without any `initialize-at-run-time` configuration: 
-the two classes of the library that hold a `SecureRandom`, `io.nats.client.support.RandomUtils` and `io.nats.client.NUID`, 
-are initialized at run time by default, so their seeds are not fixed into the image. 
-Measured with GraalVM CE 21.0.2 and jnats 2.26.4, building a static image: 
-with no flags the build succeeds and three processes started from the same binary get three different NUIDs. 
+On GraalVM for JDK 21 and later, a native image of an application that uses this library builds without any `initialize-at-run-time` configuration:
+the two classes of the library that hold a `SecureRandom`, `io.nats.client.support.RandomUtils` and `io.nats.client.NUID`,
+are initialized at run time by default, so their seeds are not fixed into the image.
+Measured with GraalVM CE 21.0.2 and jnats 2.26.4, building a static image:
+with no flags the build succeeds and three processes started from the same binary get three different NUIDs.
 The build also succeeds with the two flags that state the intent explicitly:
+
 * `--initialize-at-run-time=io.nats.client.support.RandomUtils`
 * `--initialize-at-run-time=io.nats.client.NUID`
 
 Do not pass `--initialize-at-run-time=java.security.SecureRandom` on GraalVM for JDK 21 or later. The JDK's own classes initialize `SecureRandom` during the image build, so that flag fails the build with `Classes that should be initialized at run time got initialized during image building: java.security.SecureRandom`, and marking the JDK class that triggered it for run time is refused as well. Releases before GraalVM for JDK 21 used all three flags, the `SecureRandom` one included.
 
-For a much more thorough discussion of the subject, please visit the [nats-graalvm-example](https://github.com/YunaBraska/nats-graalvm-example) repository 
+For a more detailed discussion of the subject, please visit the [nats-graalvm-example](https://github.com/YunaBraska/nats-graalvm-example) repository
 made by one of our contributors. There is a detailed demonstration for creating an efficient NATS client with GraalVM.
 This example leverages the client to connect to a server.
 
 ## Basic Usage
 
-Sending and receiving with NATS is as simple as connecting to the nats-server and publishing or subscribing for messages.
+Sending and receiving with NATS is as simple as connecting to the NATS server and publishing or subscribing for messages.
 
 Please see the examples in this project. The [Examples Readme](src/examples/java/io/nats/examples/README.md) is a good place to start.
 
-There are also examples in the [java-nats-examples](https://github.com/nats-io/java-nats-examples) repo. 
+There are also examples in the [java-nats-examples](https://github.com/nats-io/java-nats-examples) repo.
 
 ### Connecting
 
-There are five different ways to connect using the Java library, 
+There are five different ways to connect using the Java library,
 each with a parallel method that will allow doing reconnect logic if the initial connection fails.
 The ability to reconnect on the initial connection failure is _NOT_ an Options setting.
 
-1. Connect to a local server on the default url. From the Options class: `DEFAULT_URL = "nats://localhost:4222";`
+1. Connect to a local server on the default URL. From the Options class: `DEFAULT_URL = "nats://localhost:4222";`
 
     ```java
-    // default options 
+    // default options
     Connection nc = Nats.connect();
-   
-    // default options, reconnect on connect 
+
+    // default options, reconnect on connect
     Connection nc = Nats.connectReconnectOnConnect();
     ```
 
@@ -554,13 +562,13 @@ The ability to reconnect on the initial connection failure is _NOT_ an Options s
 
 #### Clusters & Reconnecting
 
-The Java client will automatically reconnect if it loses its connection to the nats-server. If given a single server, the client will keep trying that one. 
-If given a list of servers, the client will rotate between them. When the NATS servers are in a cluster, they will tell the client about the other servers. 
+The Java client will automatically reconnect if it loses its connection to the NATS server. If given a single server, the client will keep trying that one.
+If given a list of servers, the client will rotate between them. When the NATS servers are in a cluster, they will tell the client about the other servers.
 In the simplest case a client could connect to one server, learn about the cluster, and reconnect to another server if its initial one goes down.
 
 To tell the connection about multiple servers for the initial connection, use the `servers()` method on the Options builder, or call `server()` multiple times.
 
-```Java
+```java
 String[] serverUrls = {"nats://serverOne:4222", "nats://serverTwo:4222"};
 Options o = new Options.Builder().servers(serverUrls).build();
 ```
@@ -568,20 +576,23 @@ Reconnection behavior is controlled via a few options. See the Javadoc for the O
 
 ## Connection Options
 
-Connection options are configured using the `Options` class. There is a Builder that uses a fluent interface.
-It can accept `Properties` object or a path to a Properties file.
+Connection options are configured using the `Options` class. The class provides a Builder that uses a fluent interface.
+It can accept a `Properties` object or a path to a Properties file.
 
 ### Property Names
 
 The `io.nats.client.` prefix is not required in the properties file anymore. These are now equivalent:
+
 ```properties
 io.nats.client.servers=nats://localhost:4222
 ```
+
 ```properties
 servers=nats://localhost:4222
 ```
 
 ### Last-One Wins
+
 The Options builder allows you to use both properties and code. When it comes to the builder, the last one called wins.
 This applies to each property.
 
@@ -609,20 +620,20 @@ assertEquals(8000, o.getMaxMessagesInOutgoingQueue());
 
 ### Properties
 
-```
-| Name                              | Description                                                                                 
+```text
+| Name                              | Description                                                                          |
 |-----------------------------------|--------------------------------------------------------------------------------------|
 | callback.connection               | Configure a connectionListener.                                                      |
 | dataport.type                     | Configure a dataPortType.                                                            |
 | callback.error                    | Configure an errorListener.                                                          |
-| time.trace                        | Configura a TimeTraceLogger to receive trace events related to this connection       |
+| time.trace                        | Configure a TimeTraceLogger to receive trace events related to this connection       |
 | statisticscollector               | Configure the statisticsCollector.                                                   |
 | maxpings                          | Configure maxPingsOut.                                                               |
 | pinginterval                      | Configure pingInterval.                                                              |
 | cleanupinterval                   | Configure requestCleanupInterval.                                                    |
 | timeout                           | Configure connectionTimeout.                                                         |
 | socket.read.timeout               | Set the underlying socket SO_TIMEOUT property                                        |
-| socket.write.timeout              | Set the timeout around socket writes, providing support where Java is lacking.       | 
+| socket.write.timeout              | Set the timeout around socket writes, providing support where Java is lacking.       |
 | socket.so.linger                  | Configure the socket SO LINGER property for built in data port implementations.      |
 | socket.receive.buffer.size        | Set the underlying socket receive buffer size hint (SO_RCVBUF)                       |
 | socket.send.buffer.size           | Set the underlying socket send buffer size hint (SO_SNDBUF)                          |
@@ -643,15 +654,15 @@ assertEquals(8000, o.getMaxMessagesInOutgoingQueue());
 | noSubjectValidation               | Set subject validation to none.                                                      |
 | strictSubjectValidation           | Set subject validation to strict.                                                    |
 | reportNoResponders                | Configure reportNoResponders.                                                        |
-| clientsidelimitchecks             | Configure clientsidelimitchecks.                                                     | 
+| clientsidelimitchecks             | Configure clientsidelimitchecks.                                                     |
 | url                               | Configure server.  The value can be a comma-separated list of server URLs.           |
 | servers                           | Configure servers. The value can be a comma-separated list of server URLs.           |
 | password                          | Configure userinfo password.                                                         |
 | username                          | Configure userinfo username.                                                         |
 | token                             | Configure token.                                                                     |
 | token.supplier                    | Property used to set class name for the token supplier                               |
-| secure                            | See notes above on ssl configruration.                                               |
-| opentls                           | See notes above on ssl configruration.                                               |
+| secure                            | See notes above on SSL configuration.                                               |
+| opentls                           | See notes above on SSL configuration.                                               |
 | outgoingqueue.maxmessages         | Configure maxMessagesInOutgoingQueue.                                                |
 | outgoingqueue.discardwhenfull     | Configure discardMessagesWhenOutgoingQueueFull.                                      |
 | use.old.request.style             | Configure oldRequestStyle.                                                           |
@@ -668,20 +679,20 @@ assertEquals(8000, o.getMaxMessagesInOutgoingQueue());
 | tls.algorithm                     | Property for the algorithm used to create an SSLContext                              |
 | credential.path                   | Property used to set the path to a credentials file to be used in a FileAuthHandler  |
 | tls.first                         | Property used to set TLS Handshake First behavior                                    |
-| tls.verify.hostname               | Property used to set tls hostname verification, on by default; false turns it off    |
+| tls.verify.hostname               | Property used to set TLS hostname verification, on by default; false turns it off    |
 | tls.server.name                   | Property used to set the TLS server name of every server, verified and sent as SNI   |
-| tls.verify.discovered.by.ip       | Verify a discovered ip address against its address; connect to one that has no name   |
+| tls.verify.discovered.by.ip       | Verify a discovered IP address against its address; connect to one that has no name  |
 | use.timeout.exception             | Instruct the client to throw TimeoutException instead of CancellationException       |
-| advanced.request.behavior         | Surface a specific RequestFailureException (reason, status, last error) on no reply |
+| advanced.request.behavior         | Surface a specific RequestFailureException (reason, status, last error) on no reply  |
 | use.dispatcher.with.executor      | Instruct dispatchers to dispatch all messages as a task                              |
-| force.flush.on.request            | When makeing a core request, send the message as soon as it's first in the queue     |
+| force.flush.on.request            | When making a core request, send the message as soon as it's first in the queue      |
 | executor.service.class            | Property used to set class name for the main executor                                |
 | scheduled.executor.service.class  | Property used to set class name for the scheduled executor                           |
 | connect.executor.service.class    | Property used to set class name for the connection executor                          |
 | callback.executor.service.class   | Property used to set class name for the callback executor                            |
 | reader.executor.service.class     | Property used to set class name for the reader executor                              |
 | writer.executor.service.class     | Property used to set class name for the writer executor                              |
-| connect.thread.factory.class      | Property used to set class name for the connection executor thread factory           |              
+| connect.thread.factory.class      | Property used to set class name for the connection executor thread factory           |
 | callback.thread.factory.class     | Property used to set class name for the callback executor thread factory             |
 | reader.thread.factory.class       | Property used to set class name for the reader thread factory                        |
 | writer.thread.factory.class       | Property used to set class name for the writer thread factory                        |
@@ -691,6 +702,7 @@ assertEquals(8000, o.getMaxMessagesInOutgoingQueue());
 
 ### AuthHandler and JWT Credentials
 You can manually create the AuthHandler and set it in the options
+
 ```java
 AuthHandler ah = Nats.credentials("path/to/my.creds");
 Options options = new Options.Builder()
@@ -699,19 +711,25 @@ Options options = new Options.Builder()
 ```
 
 or you can now set the file path directly and an AuthHandler will be created:
+
 ```java
 Options options = new Options.Builder()
     .credentialPath("path/to/my.creds")
     .build();
 ```
+
 The developer can also set the credential path in a properties file:
+
 ```properties
 io.nats.client.credential.path=path/to/my.creds
 ```
+
 ### Fast Fallback
-For mobile or frontend clients, you can enable fast fallback ([RFC](https://datatracker.ietf.org/doc/html/rfc6555)) to improve connection speed and reliability when connecting 
-to hostnames that resolve to multiple IP addresses (IPv4/IPv6). This feature helps the client quickly select the fastest 
+
+For mobile or frontend clients, you can enable fast fallback ([RFC](https://datatracker.ietf.org/doc/html/rfc6555)) to improve connection speed and reliability when connecting
+to hostnames that resolve to multiple IP addresses (IPv4/IPv6). This feature helps the client quickly select the fastest
 available address, reducing latency and improving resiliency in diverse network environments.
+
 ```java
 Options options = new Options.Builder()
     .enableFastFallback()
@@ -739,6 +757,7 @@ public Builder tlsAlgorithm(String tlsAlgorithm)
 ```
 
 There are equivalent properties for these builder methods (except sslContext):
+
 ```properties
 # Generic SSLContext Creation
 io.nats.client.secure=true
@@ -753,6 +772,7 @@ io.nats.client.tls.algorithm=SunX509
 ```
 
 When options are built, the SSLContext will be accepted or created in the following order.
+
 1. If it's directly provided via the builder `sslContext(SSLContext ctx)` method.
 2. If `keyStore` is provided, an SSLContext will be created using all custom properties. If not supplied, the tls algorithm is `SunX509`
 3. If `opentls` is true or any of the bootstrap servers has `opentls` as their scheme, a generic SSLContext will be created that **"trusts all certs"**. Asking for both, by setting `secure` and `opentls`, or with a bootstrap list that mixes `opentls` with `tls` or `wss`, is rejected; see [TLS configuration](docs/TLS_CONFIGURATION.md).
@@ -762,7 +782,7 @@ When the options end up with an SSLContext by any of these routes, a bootstrap s
 
 ### Publishing
 
-Once connected, publishing is accomplished via one of three methods:
+Once connected, messages can be published in three different ways:
 
 1. With a subject and message body:
 
@@ -776,7 +796,7 @@ Once connected, publishing is accomplished via one of three methods:
     nc.publish("subject", "replyto", "hello world".getBytes(StandardCharsets.UTF_8));
     ```
 
-3. As a request that expects a reply. This method uses a Future to allow the application code to wait for the response. Under the covers a request/reply pair is the same as a publish/subscribe only the library manages the subscription for you.
+3. As a request that expects a reply. This method uses a Future to allow the application code to wait for the response. Internally a request/reply pair is the same as a publish/subscribe only the library manages the subscription for you.
 
     ```java
     Future<Message> incoming = nc.request("subject", "hello world".getBytes(StandardCharsets.UTF_8));
@@ -784,7 +804,7 @@ Once connected, publishing is accomplished via one of three methods:
     String response = new String(msg.getData(), StandardCharsets.UTF_8);
     ```
 
-All of these methods, as well as the incoming message code use byte arrays for maximum flexibility. Applications can
+All these methods, as well as the incoming-message handling code use byte arrays for maximum flexibility. Applications can
 send JSON, Strings, YAML, Protocol Buffers, or any other format through NATS to applications written in a wide range of
 languages.
 
@@ -832,8 +852,8 @@ The Java NATS library provides two mechanisms to listen for messages, three if y
 
 ## JetStream
 
-Publishing and subscribing to JetStream-enabled servers are straightforward. A 
-JetStream-enabled application will connect to a server, establish a JetStream 
+Publishing and subscribing to JetStream-enabled servers are straightforward. A
+JetStream-enabled application will connect to a server, establish a JetStream
 context, and then publish or subscribe.  This can be mixed and matched with a standard
 NATS subject, and JetStream subscribers, depending on configuration, receive messages
 from both streams and directly from other NATS producers.
@@ -856,24 +876,26 @@ NATS authorization.
 #### Subject and Queue Name Validation
 
 For subjects, the client was strict when validating subject names for consumer subject filters and subscriptions.
-It only allowed printable ascii characters except for `*`, `>`, `.`, `\\` and `/`. 
+It only allowed printable ASCII characters except for `*`, `>`, `.`, `\\` and `/`.
 This restriction has been changed to the following:
+
 * cannot contain spaces \r \n \t
 * cannot start or end with a subject token delimiter
 * cannot have empty segments
 
-This means that UTF characters are now allowed in subjects in this client.
+This means that Unicode characters are now allowed in subjects in this client.
 
 For queue names, there has been inconsistent validation, if any. Queue names now require the same validation as subjects.
 
 #### Subscribe Subject Validation
 
-Additionally, for subjects used in the subscribe api, applications may start throwing an exception:
+Additionally, for subjects used in the subscribe API, applications may start throwing an exception:
 
 ```text
 90011 Subject does not match consumer configuration filter
 ```
-Let's say you have a stream with subject `foo.>` And you are subscribing to `foo.a`.
+
+Suppose you have a stream with subject `foo.>` and you are subscribing to `foo.a`.
 When you don't supply a filter subject on a consumer, it becomes `>`, which means all subjects.
 
 So this is a problem, because you think you are subscribing to `foo.a` but in reality, without this check,
@@ -911,7 +933,7 @@ are publish expectations, such as a particular stream name, previous message ID,
 These are hints to the server that it should reject messages where these are not met, primarily for enforcing your ordering
 or ensuring messages are not stored on the wrong stream.
 
-The PublishOptions are immutable, but the builder an be re-used for expectations by clearing the expected.
+The PublishOptions are immutable, but the builder an be reused for expectations by clearing the previously configured expectations.
 
 For example:
 
@@ -934,7 +956,7 @@ See `NatsJsPubWithOptionsUseCases.java` in the JetStream examples for a detailed
 
 ```java
 List<CompletableFuture<PublishAck>> futures = new ArrayList<>();
-for (int x = 1; x < roundCount; x++) {
+for (int x = 0; x < roundCount; x++) {
     // create a typical NATS message
     Message msg = NatsMessage.builder()
     .subject("foo")
@@ -960,7 +982,7 @@ server to respond to the client with the PublishAck.
 
 ### Consuming Messages
 
-There are two methods of subscribing, **Push** and **Pull** with each variety having its own set of options and abilities. 
+There are two methods of subscribing, **Push** and **Pull** with each variety having its own set of options and abilities.
 
 #### Asynchronous Push Subscription
 
@@ -987,10 +1009,11 @@ See the `NatsJsPushSubWithHandler.java` in the JetStream examples for a detailed
 
 #### Subscribe Subject
 
-With the introduction of simplification, the various original subscribe methods available will eventually be deprecated.
+With the introduction of the simplified API, the various original subscribe methods available will eventually be deprecated.
 But since they are available, we need to address the concept of the "subscribe subject".
 
 Consider the example:
+
 ```java
 js.subscribe("my-subject", disp, handler, autoAck);
 ```
@@ -1005,7 +1028,7 @@ An ephemeral consumer will be created for that subject, assuming that subject ca
 
 ```java
 JetStream js = nc.jetStream();
-JetStreamSubscription sub = subscribe(subject)
+JetStreamSubscription sub = js.subscribe(subject);
 ```
 
 If a subscribe call has either a PushSubscribeOptions or PullSubscribeOptions that have a ConsumerConfiguration
@@ -1022,7 +1045,7 @@ part of the bind, the subject will be retrieved from the consumer looked-up via 
 
 #### Synchronous Consuming
 
-See `NatsJsPushSub.java` in the JetStream examples for a detailed and runnable example.
+See `NatsJsPushSub.java` in the JetStream examples for a detailed, runnable example.
 
 ```java
 PushSubscribeOptions so = PushSubscribeOptions.builder()
@@ -1038,7 +1061,7 @@ Message msg = sub.nextMessage(Duration.ofSeconds(1));
 
 #### Multiple Filter Subjects
 
-The client has the ability to have multiple filter subjects for any single JetStream consumer. 
+The client has the ability to have multiple filter subjects for any single JetStream consumer.
 This can only be set up via the Consumer Configuration.
 
 ```java
@@ -1056,34 +1079,35 @@ There are multiple types of acknowledgements in JetStream:
 * `Message.ackSync(Duration)`: Acknowledges a message and waits for a confirmation. When used with deduplication, this creates exactly once delivery guarantees (within the deduplication window).  This may significantly impact the performance of the system.
 * `Message.nak()`: A negative acknowledgment indicating processing failed and the message should be resent later.
 * `Message.term()`: Never send this message again, regardless of configuration.
-* `Message.inProgress()`:  The message is being processed and reset the redelivery timer in the server.  The message must be acknowledged later when processing is complete.
+* `Message.inProgress()`: The message is being processed and resets the redelivery timer in the server. The message must be acknowledged later when processing is complete.
 
-Note that the exactly once delivery guarantee can be achieved by using a consumer with explicit ack mode attached to stream setup with a deduplication window and using the `ackSync` to acknowledge messages.  The guarantee is only valid for the duration of the deduplication window.
+Note that the exactly once delivery guarantee can be achieved by using a consumer with explicit ack mode attached to stream setup with a deduplication window and using the `ackSync` to acknowledge messages. The guarantee is only valid for the duration of the deduplication window.
 
 ### Ordered Push Subscription Option
 
-You can now configure a Push Subscription to be "Ordered". 
+You can now configure a Push Subscription to be "Ordered".
 When you set this flag, the library will take over the creation of the consumer and create a subscription that guarantees the order of messages.
 This consumer will use flow control with a default heartbeat of 5 seconds. Messages will not require acks as the Ack Policy will be set to No Ack.
 When creating the subscription, there are some restrictions for the consumer configuration settings.
 
-- Ack policy must be AckPolicy.None (or left unset). maxAckPending will be ignored.
-- Deliver Group (aka Queue) cannot be used
-- You cannot set a durable consumer name
-- You cannot set the Deliver Subject
-- max deliver can only be set to 1 (or left unset)  
-- The idle heartbeat cannot be less than 5 seconds. Flow control will automatically be used.
+* Ack policy must be AckPolicy.None (or left unset). maxAckPending will be ignored.
+* Deliver Group (aka Queue) cannot be used
+* You cannot set a durable consumer name
+* You cannot set the Deliver Subject
+* max deliver can only be set to 1 (or left unset)
+* The idle heartbeat cannot be less than 5 seconds. Flow control will automatically be used.
 
-You can, however, set the Deliver Policy which will be used to start the subscription. 
+You can, however, set the Deliver Policy which will be used to start the subscription.
 
 ### Client Error Messages
 
-`In addition to some generic validation messages for values in builders, there are also additional grouped and numbered client error messages:
+In addition to some generic validation messages for values in builders, there are also additional grouped and numbered client error messages:
+
 * Subscription building and creation
 * Consumer creation
 * Object Store operations
 
-```
+```text
 | Name                                         | Group-Code| Description                                                                                                    |
 |----------------------------------------------|-----------|----------------------------------------------------------------------------------------------------------------|
 | JsSoDurableMismatch                          | SO-90101  | Builder durable must match the consumer configuration durable if both are provided.                            |
@@ -1121,7 +1145,7 @@ You can, however, set the Deliver Policy which will be used to start the subscri
 | JsSubPushCantHaveMaxBytes                    | SUB-90020 | Push subscriptions cannot supply max bytes.                                                                    |
 | JsSubPushAsyncCantSetPending                 | SUB-90021 | Pending limits must be set directly on the dispatcher.                                                         |
 | JsSubSubjectNeededToLookupStream             | SUB-90022 | Subject needed to lookup stream. Provide either a subscribe subject or a ConsumerConfiguration filter subject. |
-| JsConsumerCreate290NotAvailable              | CON-90301 | Name field not valid when v2.9.0 consumer create api is not available.                                         |
+| JsConsumerCreate290NotAvailable              | CON-90301 | Name field not valid when v2.9.0 consumer create API is not available.                                         |
 | JsConsumerNameDurableMismatch                | CON-90302 | Name must match durable if both are supplied.                                                                  |
 | JsMultipleFilterSubjects210NotAvailable      | CON-90303 | Multiple filter subjects not available until server version 2.10.0.                                            |
 | OsObjectNotFound                             | OS-90201  | The object was not found.                                                                                      |
@@ -1139,7 +1163,7 @@ You can, however, set the Deliver Policy which will be used to start the subscri
 
 NATS supports TLS 1.2 and TLS 1.3. The client negotiates TLS 1.3 where the server and the JVM support it, and never below TLS 1.2, whatever the SSLContext. The server can be configured to verify client certificates or not. Depending on this setting, the client has several options.
 
-1. The Java library allows the use of the tls:// protocol in its urls. This setting expects a default SSLContext to be set. You can set this default context using System properties, or in code. For example, you could run the Publish example using:
+1. The Java library allows the use of the tls:// protocol in its URLs. This setting expects a default SSLContext to be set. You can set this default context using System properties, or in code. For example, you could run the Publish example using:
 
     ```bash
     java -Djavax.net.ssl.keyStore=src/test/resources/keystore.jks -Djavax.net.ssl.keyStorePassword=password -Djavax.net.ssl.trustStore=src/test/resources/truststore.jks -Djavax.net.ssl.trustStorePassword=password io.nats.examples.NatsPub tls://localhost:4443 test "hello world"
@@ -1182,8 +1206,8 @@ https://github.com/nats-io/nats.java/blob/main/src/test/java/io/nats/client/Test
 
 ### TLS Certs
 
-The raw TLS test certs are in [src/test/resources/certs](src/test/resources/certs) and come from the [nats.go](https://github.com/nats-io/nats.go) repository. 
-However, the java client also needs a keystore and truststore.jks files for creating a context. These can be created using the following commands:
+The raw TLS test certs are in [src/test/resources/certs](src/test/resources/certs) and come from the [nats.go](https://github.com/nats-io/nats.go) repository.
+However, the Java client also needs a keystore and truststore.jks files for creating a context. These can be created using the following commands:
 
 
 ```bash
@@ -1198,8 +1222,9 @@ However, the java client also needs a keystore and truststore.jks files for crea
 
 ### TLS client versus server checks
 
-When creating a connection, client TLS behavior is set while creating options.
+When creating a connection, client's TLS behavior is configured when creating the options.
 The client assumes TLS is requested if there is an SSLContext instance in the options. There are two ways one exists:
+
 1. The user directly supplied one, or supplied the keystore and truststore it is built from
 2. A default one was created because `secure()`, `tlsFirst()` or `tlsServerName()` was called, or because a supplied server url has a secure protocol such as `tls`, `wss` or `opentls`
 
@@ -1218,7 +1243,8 @@ With TLS after INFO the server's first INFO arrives in plaintext. Its `connect_u
 
 
 ### TLS Handshake First
-In Server 2.10.3 and later, there is the ability to have TLS Handshake First.
+
+Starting with server version 2.10.3, there is the ability to have TLS Handshake First.
 
 The server config will contain this:
 
@@ -1236,7 +1262,8 @@ but the server is not configured to perform the TLS handshake
 first, the connection will fail.
 
 ### Reverse Proxy
-In a reverse proxy configuration, the client connects securely to the reverse proxy, 
+
+In a reverse proxy configuration, the client connects securely to the reverse proxy,
 and the proxy may connect securely or insecurely to the server.
 
 If the proxy connects securely to the server,
@@ -1246,7 +1273,7 @@ But most commonly, the proxy connects insecurely to the server.
 This is where server configuration comes into play.
 You will need to configure the server like so:
 
-```
+```text
 tls {}
 allow_non_tls: true
 ```
@@ -1264,19 +1291,20 @@ server configuration.
 You have to make sure you can properly connect securely to the proxy,
 and that's where the code in this sample comes in.
 
-### NKey-based Challenge Response Authentication
+### NKey-based Challenge-Response Authentication
 
-The NATS server is adding support for a challenge response authentication scheme based on [NKeys](https://github.com/nats-io/nkeys). Version 2.2.0 of
+The NATS server is adding support for a challenge-response authentication scheme based on [NKeys](https://github.com/nats-io/nkeys). Version 2.2.0 of
 the Java client supports this scheme via an AuthHandler interface. *Version 2.3.0 replaced several NKey methods that used strings with methods using char[] to improve security.*
 
 ### OCSP Stapling
+
 The server supports OCSP stapling. To enable Java to automatically check the stapling
 when making TLS connections, you must set system properties. Please be aware that this affects the _entire_ JVM,
 so all connections.
 
 These properties can be set from your command line or from your Java code:
 
-```
+```java
 System.setProperty("jdk.tls.client.enableStatusRequestExtension", "true");
 System.setProperty("com.sun.net.ssl.checkRevocation", "true");
 ```
@@ -1295,14 +1323,13 @@ After recent tests we realized that TLS performance is lower than we would like.
 * TLS still comes at a price (1gb/s vs. 4gb/s in some tests), but using the JNI libraries can result in a 10x boost in our testing
 * If TLS performance is reasonable for your application, we recommend using the j2se implementation for simplicity
 
-To use Conscrypt or Wildfly, you will need to add the appropriate jars to your class path and create an SSL context manually. This context can be passed to the Options used when creating a connection. 
+To use Conscrypt or Wildfly, you will need to add the appropriate jars to your classpath and create an SSL context manually. This context can be passed to the Options used when creating a connection.
 The NATSAutoBench example provides a Conscrypt flag which can be used to try out the library, manually including the jar is required.
 
 ## Manual Pull Subscriptions
 
 Pull subscriptions are always synchronous. The server organizes messages into a batch
 which it sends when requested. You must make a new pull request for each batch.
-
 
 ```java
 PullSubscribeOptions pullOptions = PullSubscribeOptions.builder()
@@ -1338,7 +1365,7 @@ provide it, it must match the consumer subject filter, or you will receive an
 #### Fetch
 
 ```java
-List<Message> message = sub.fetch(100, Duration.ofSeconds(1));
+List<Message> messages = sub.fetch(100, Duration.ofSeconds(1));
 for (Message m : messages) {
    // process message
    m.ack();
@@ -1454,14 +1481,15 @@ There is a new connection Option, `tlsFirst` for "TLS Handshake First"
 See the [TLS Handshake First](#tls-handshake-first) for more details.
 
 #### Version 2.17.0: Server 2.10 support.
+
 The release has support for Server 2.10 features and client validation improvements including:
 
 * Stream and Consumer info timestamps
 * Stream Configuration
-    * Compression Option
-    * Subject Transform
-    * Consumer Limits
-    * First Sequence
+  * Compression Option
+  * Subject Transform
+  * Consumer Limits
+  * First Sequence
 * [Multiple Filter Subjects](#multiple-filter-subjects)
 * [Subject and Queue Name Validation](#subject-and-queue-name-validation)
 * [Subscribe Subject Validation](#subscribe-subject-validation)
@@ -1469,22 +1497,23 @@ The release has support for Server 2.10 features and client validation improveme
 ### Version 2.16.14: Options properties improvements
 
 In this release, support was added to
+
 * support property keys with or without the prefix 'io.nats.client.'
-* allow creation of connections requiring an AuthHandler for JWT to specify the credentials file in a properties files, instead of needing to provide an instance of AuthHandler in code.
-* allow creation of connections requiring an SSL context to specify key and trust store information in a properties files so an SSLContext can be created automatically instead of needing to provide an instance of an SSLContext in code.
+* allow creation of connections requiring an AuthHandler for JWT to specify the credentials file in a properties file, instead of needing to provide an instance of AuthHandler in code.
+* allow creation of connections requiring an SSL context to specify key and trust store information in a properties file so an SSLContext can be created automatically instead of needing to provide an instance of an SSLContext in code.
 
 For details on the other features, see the "Options" sections
 
-### Version 2.16.8: Websocket Support
+### Version 2.16.8: WebSocket Support
 
-As of version 2.16.8 Websocket (`ws` and `wss`) protocols are supported for connecting to the server.
+As of version 2.16.8 WebSocket (`ws` and `wss`) protocols are supported for connecting to the server.
 For instance, your server bootstrap url might be `ws://my-nats-host:80` or `wss://my-nats-host:443`.
 
-Your server must be properly configured for websocket, see the NATS.IO docs
+Your server must be properly configured for WebSocket connections, see the NATS.IO docs
 [WebSocket Configuration Example](https://docs.nats.io/running-a-nats-service/configuration/websocket/websocket_conf)
 for more information.
 
-If you use secure websockets (wss), your connection must be securely configured in the same way you would configure a `tls` connection.
+If you use secure WebSockets (wss), your connection must be securely configured in the same way you would configure a `tls` connection.
 
 ### Version 2.16.0: Consumer Create
 
@@ -1641,7 +1670,7 @@ Many of the tests run nats-server on a custom port. If nats-server is in your pa
 
 ## Examples
 
-The [**examples directory**](https://github.com/nats-io/nats.java/tree/main/src/examples/java/io/nats/examples) covers basic api use.
+The [**examples directory**](examples/src/main/java/io/nats/examples) covers basic API use.
 
 The examples are easiest to run directly from an IDE, but can also be run from the command line if you build the Uber Jar
 
