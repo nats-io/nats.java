@@ -5,6 +5,7 @@
 This folder contains a number of examples:
 
 ### Regular Nats Examples
+
 1. `ConnectTime.java` - how to build a listener that will track connect time.
 1. `NatsPub.java` - publishes messages
 1. `NatsPubMany.java` - publishes many messages
@@ -14,9 +15,10 @@ This folder contains a number of examples:
 1. `NatsSub.java` - reads messages synchronously
 1. `NatsSubDispatch.java` - uses asynchronous dispatching for incoming messages
 1. `NatsSubQueue.java` - subscribes on a queue for message load balancing
-1. `NatsSubQueueFull.java` - fuller publish and queue subscribe example
+1. `NatsSubQueueFull.java` - more comprehensive publishing and queue subscription example
    
 ### JetStream Examples
+
 In the `io.nats.examples.jetstream` package...
 
 1. `NatsJsPub.java` - publish JetStream messages
@@ -44,21 +46,25 @@ In the `io.nats.examples.jetstream` package...
 1. `NatsJsPushSubQueueDurable.java` - push subscribing to read messages in a load balance queue using a durable consumer
 
 ### JetStream Management / Admin Examples
-1. `NatsJsManageConsumers.java` - demonstrate the management of consumers
-1. `NatsJsManageStreams.java` - demonstrate the management of streams
+
+1. `NatsJsManageConsumers.java` - demonstrate consumer management
+1. `NatsJsManageStreams.java` - demonstrate stream management
 1. `NatsJsMirrorSubUseCases.java` -
 1. `NatsJsPrefix.java` - demonstrate connecting on an account that uses a custom prefix
 
 ### Key Value / Object Store
+
 1. `NatsKeyValueFull.java` -
 
 ### Other examples
+
 1. `autobench` - benchmarks the current system/setup in several scenarios
 1. `benchmark` - benchmark that supports multiple threads
 1. `stability` - a small producer and subscriber that run forever printing some status every so often. These are intended for long running tests without burning the CPU.
 1. `jsmulti` - a multi-faceted tool that allows you to do a variety of publishing and subscribing to both core NATS and JetStream subjects. Please see the [JsMultiTool README](jsmulti/README.md) 
 
 ### Example Support
+
 1. `ExampleArgs.java` - Helper to manage command line arguments.
 1. `ExampleAuthHandler.java` - Example of an auth handler.
 1. `ExampleUtils.java` - Miscellaneous utils used to start or in running examples.
@@ -69,6 +75,7 @@ All of these examples take the server URL on the command line, which means that 
 ## Running the examples
 
 The easiest way to run the examples is from an IDE, but they can be run from the command line. First, Build the Uber Jar
+
 ```bash
 gradlew clean uberJar
 ```
@@ -77,17 +84,19 @@ gradlew clean uberJar
 
 * If you purposefully want to see the usage string run the program with `-h`, `-help`, `-u`, `-usage`.
 
-* All examples require a server url, but it's always optional to provide one as part of the command.
-If not supplied, the program will use `nats://localhost:4222`
+* All examples support specifying the server URL as a command-line argument.
+If no URL is provided, the default `nats://localhost:4222` is used.
 
-* If you want to run the program from an ide, you can take advantage of the ide runner to provide arguments.
+* If you want to run the program from an IDE, you can take advantage of the IDE runner to provide arguments.
 You can also just insert some code before the arguments are processed to set the arguments directly. For example;
+
     ```java
     args = "-arg1 myArg1 -arg2 myArg2".split(" ");
     args = new String[] {"-arg1", "myArg1", "-arg2", "myArg2"};
     ```
 
 ### Classpath 
+
 In the examples, the usage will show `java -cp <classpath> ...` Use the Uber Jar you built and replace `{major.minor.patch}` with the correct version.
 For example:
 
@@ -101,7 +110,7 @@ To see how queues split messages, run the `NatsQSub` in multiple windows and the
 
 ## Running with TLS
 
-A set of sample certificates are provided in the repo for testing. These use the highly secure password `password`. To run with the full client and trust default keystore you can use command line arguments to set System properties.
+A set of sample certificates is provided in the repo for testing. These use the highly secure password `password`. To run with the full client and trust default keystore you can use command line arguments to set System properties.
 
 ```bash
 java -Djavax.net.ssl.keyStore=src/test/resources/keystore.jks -Djavax.net.ssl.keyStorePassword=password -Djavax.net.ssl.trustStore=src/test/resources/truststore.jks -Djavax.net.ssl.trustStorePassword=password io.nats.examples.NatsPub tls://localhost:4443 test "hello world"
