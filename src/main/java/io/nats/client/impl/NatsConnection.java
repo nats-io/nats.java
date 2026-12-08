@@ -2869,58 +2869,71 @@ class NatsConnection implements Connection {
         try {
             this.flush(timeout); // Flush and wait up to the timeout, if this fails, let the caller know
         } catch (Exception e) {
-            this.close(false, false);
+            try {
+                this.close(false, false);
+            } finally {
+                tracker.complete(false);
+            }
             throw e;
         }
 
         consumers.forEach(NatsConsumer::markUnsubedForDrain);
 
         // Wait for the timeout or all consumers are drained
-        executor.submit(() -> {
-            try {
-                long timeoutNanos = (timeout == null || timeout.toNanos() <= 0)
-                    ? Long.MAX_VALUE : timeout.toNanos();
-                long startTime = System.nanoTime();
-                while (NatsSystemClock.nanoTime() - startTime < timeoutNanos && !Thread.interrupted()) {
-                    consumers.removeIf(NatsConsumer::isDrained);
-                    if (consumers.isEmpty()) {
-                        break;
-                    }
-                    //noinspection BusyWait
-                    Thread.sleep(1); // Sleep 1 milli
-                }
-
-                // Stop publishing
-                this.blockPublishForDrain.set(true);
-
-                // One last flush
-                if (timeout == null || timeout.equals(Duration.ZERO)) {
-                    this.flush(Duration.ZERO);
-                } else {
-                    Instant now = Instant.now();
-                    Duration passed = Duration.between(start, now);
-                    Duration newTimeout = timeout.minus(passed);
-                    if (newTimeout.toNanos() > 0) {
-                        this.flush(newTimeout);
-                    }
-                }
-                this.close(false, false); // close the connection after the last flush
-                tracker.complete(consumers.isEmpty());
-            } catch (TimeoutException e) {
-                this.processException(e);
-            } catch (InterruptedException e) {
-                this.processException(e);
-                Thread.currentThread().interrupt();
-            } finally {
+        try {
+            executor.submit(() -> {
                 try {
-                    this.close(false, false);// close the connection after the last flush
+                    long timeoutNanos = (timeout == null || timeout.toNanos() <= 0)
+                        ? Long.MAX_VALUE : timeout.toNanos();
+                    long startTime = System.nanoTime();
+                    while (NatsSystemClock.nanoTime() - startTime < timeoutNanos && !Thread.interrupted()) {
+                        consumers.removeIf(NatsConsumer::isDrained);
+                        if (consumers.isEmpty()) {
+                            break;
+                        }
+                        //noinspection BusyWait
+                        Thread.sleep(1); // Sleep 1 milli
+                    }
+
+                    // Stop publishing
+                    this.blockPublishForDrain.set(true);
+
+                    // One last flush
+                    if (timeout == null || timeout.equals(Duration.ZERO)) {
+                        this.flush(Duration.ZERO);
+                    } else {
+                        Instant now = Instant.now();
+                        Duration passed = Duration.between(start, now);
+                        Duration newTimeout = timeout.minus(passed);
+                        if (newTimeout.toNanos() > 0) {
+                            this.flush(newTimeout);
+                        }
+                    }
+                    this.close(false, false); // close the connection after the last flush
+                    tracker.complete(consumers.isEmpty());
+                } catch (TimeoutException e) {
+                    this.processException(e);
                 } catch (InterruptedException e) {
-                    processException(e);
+                    this.processException(e);
                     Thread.currentThread().interrupt();
+                } finally {
+                    try {
+                        this.close(false, false);// close the connection after the last flush
+                    } catch (InterruptedException e) {
+                        processException(e);
+                        Thread.currentThread().interrupt();
+                    }
+                    tracker.complete(false);
                 }
+            });
+        } catch (RuntimeException e) {
+            try {
+                this.close(false, false);
+            } finally {
                 tracker.complete(false);
             }
-        });
+            throw e;
+        }
 
         return tracker;
     }

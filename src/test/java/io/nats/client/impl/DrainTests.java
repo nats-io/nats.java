@@ -20,6 +20,7 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -688,5 +689,50 @@ public class DrainTests {
                 subCon.drain(Duration.ofSeconds(1));
             }
         });
+    }
+
+    @Test
+    public void testConcurrentDrainFutureCompletesWhenFlushFails() throws Exception {
+        try (NatsServerProtocolMock ts = new NatsServerProtocolMock(NatsServerProtocolMock.ExitAt.NO_EXIT)) {
+            Connection nc = Nats.connect(new Options.Builder()
+                    .server("nats://localhost:" + ts.getPort())
+                    .maxReconnects(0)
+                    .connectionTimeout(Duration.ofSeconds(2))
+                    .build());
+
+            assertSame(Connection.Status.CONNECTED, nc.getStatus(), "Connected Status");
+
+            AtomicReference<Throwable> firstDrainError = new AtomicReference<>();
+            CountDownLatch firstDrainStarted = new CountDownLatch(1);
+            CountDownLatch firstDrainDone = new CountDownLatch(1);
+
+            Thread t1 = new Thread(() -> {
+                firstDrainStarted.countDown();
+                try {
+                    nc.drain(Duration.ofMillis(250));
+                } catch (Throwable t) {
+                    firstDrainError.set(t);
+                } finally {
+                    firstDrainDone.countDown();
+                }
+            });
+            t1.start();
+
+            assertTrue(firstDrainStarted.await(2, TimeUnit.SECONDS));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (!((NatsConnection) nc).isDraining() && System.nanoTime() < deadline) {
+                Thread.sleep(5);
+            }
+            assertTrue(((NatsConnection) nc).isDraining(), "Connection should be in draining state");
+
+            CompletableFuture<Boolean> concurrentDrainFuture = nc.drain(Duration.ofMillis(250));
+
+            assertTrue(firstDrainDone.await(3, TimeUnit.SECONDS), "First drain call should finish");
+            assertTrue(firstDrainError.get() instanceof TimeoutException,
+                    "Expected TimeoutException, got " + firstDrainError.get());
+            assertSame(Connection.Status.CLOSED, nc.getStatus(), "Connection should be CLOSED after failed drain flush");
+            assertTrue(concurrentDrainFuture.isDone(), "Shared drain future should complete when drain flush fails");
+            assertFalse(concurrentDrainFuture.get(1, TimeUnit.SECONDS));
+        }
     }
 }
