@@ -124,13 +124,16 @@ public interface JetStreamManagement {
     ConsumerInfo addOrUpdateConsumer(String streamName, ConsumerConfiguration config) throws IOException, JetStreamApiException;
 
     /**
-     * Creates a consumer. Must not already exist.
+     * Creates a consumer. If a consumer with that name already exists, the call succeeds
+     * only when the configuration is the same. Servers before 2.16 also refuse an existing
+     * ephemeral consumer with the same configuration.
      * @param streamName name of the stream
      * @param config the consumer configuration to use.
      * @return consumer information.
      * @throws IOException covers various communication issues with the NATS
      *         server such as timeout or interruption
-     * @throws JetStreamApiException the request had an error related to the data such as the consumer already exists
+     * @throws JetStreamApiException the request had an error related to the data such as
+     *         a consumer with that name already exists with a different configuration
      */
     ConsumerInfo createConsumer(String streamName, ConsumerConfiguration config) throws IOException, JetStreamApiException;
 
