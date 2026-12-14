@@ -97,7 +97,7 @@ java -cp build/libs/java-nats-{major.minor.patch}-SNAPSHOT-uber.jar io.nats.exam
 
 ### Some examples depend on others
 
-To see how queues split messages, run the `NatsQSub` in multiple windows and then run `NatsPub`. Messages should be distributed between the clients. On the other hand, if you run `NatsSub` in multiple shells and then run `NatsPub` you will get the message at all subscribers.
+To see how queues split messages, run the `NatsSubQueue` in multiple windows and then run `NatsPub`. Messages should be distributed between the clients. On the other hand, if you run `NatsSub` in multiple shells and then run `NatsPub` you will get the message at all subscribers.
 
 ## Running with TLS
 
