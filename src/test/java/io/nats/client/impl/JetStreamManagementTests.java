@@ -1465,12 +1465,20 @@ public class JetStreamManagementTests extends JetStreamTestBase {
             assertEquals(name, ci.getName());
             assertNull(ci.getConsumerConfiguration().getFilterSubject());
 
-            // any other create no good
-            e = assertThrows(JetStreamApiException.class, () -> jsmNew.createConsumer(stream1, cc11));
+            // create again with the same config ok as of 2.16, which made create idempotent for ephemerals,
+            // as it already was for durables. Not checked on older servers, where the server fix may be backported.
+            if (atLeast2_16(nc.getServerInfo())) {
+                ci = jsmNew.createConsumer(stream1, cc11);
+                assertEquals(name, ci.getName());
+                assertNull(ci.getConsumerConfiguration().getFilterSubject());
+            }
+
+            // create with a different config no good
+            ConsumerConfiguration cc12 = ConsumerConfiguration.builder().name(name).description(variant()).build();
+            e = assertThrows(JetStreamApiException.class, () -> jsmNew.createConsumer(stream1, cc12));
             assertEquals(10148, e.getApiErrorCode());
 
             // update ok when exists
-            ConsumerConfiguration cc12 = ConsumerConfiguration.builder().name(name).description(variant()).build();
             ci = jsmNew.updateConsumer(stream1, cc12);
             assertEquals(name, ci.getName());
             assertNull(ci.getConsumerConfiguration().getFilterSubject());
@@ -1496,12 +1504,19 @@ public class JetStreamManagementTests extends JetStreamTestBase {
             assertEquals(name, ci.getName());
             assertEquals(fs1, ci.getConsumerConfiguration().getFilterSubject());
 
-            // any other create no good
-            e = assertThrows(JetStreamApiException.class, () -> jsmNew.createConsumer(stream2, cc21));
+            // create again with the same config ok as of 2.16
+            if (atLeast2_16(nc.getServerInfo())) {
+                ci = jsmNew.createConsumer(stream2, cc21);
+                assertEquals(name, ci.getName());
+                assertEquals(fs1, ci.getConsumerConfiguration().getFilterSubject());
+            }
+
+            // create with a different config no good
+            ConsumerConfiguration cc22 = ConsumerConfiguration.builder().name(name).filterSubjects(fs2).build();
+            e = assertThrows(JetStreamApiException.class, () -> jsmNew.createConsumer(stream2, cc22));
             assertEquals(10148, e.getApiErrorCode());
 
             // update ok when exists
-            ConsumerConfiguration cc22 = ConsumerConfiguration.builder().name(name).filterSubjects(fs2).build();
             ci = jsmNew.updateConsumer(stream2, cc22);
             assertEquals(name, ci.getName());
             assertEquals(fs2, ci.getConsumerConfiguration().getFilterSubject());
