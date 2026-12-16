@@ -62,16 +62,20 @@ jar {
     manifest {
         attributes('Automatic-Module-Name': 'io.nats.jnats')
     }
-    bundle {
-        bnd("Bundle-Name": "io.nats.jnats",
-                "Bundle-Vendor": "nats.io",
-                "Bundle-Description": "Java Nats",
-                "Bundle-DocURL": "https://github.com/nats-io/nats.java"
-        )
-    }
+    // Nested `bundle { bnd(...) }` configured the unused `bundle` task, not this
+    // jar, so published artifacts never received those headers (see #1677).
+    bnd('Bundle-Name': 'io.nats.jnats',
+            'Bundle-Vendor': 'nats.io',
+            'Bundle-Description': 'Java Nats',
+            'Bundle-DocURL': 'https://github.com/nats-io/nats.java',
+            // Types in these packages appear in public signatures (Headers, Status).
+            'Export-Package': 'io.nats.client,io.nats.client.api,io.nats.client.impl,io.nats.client.support,io.nats.service'
+    )
 }
 
 test {
+    dependsOn jar
+    systemProperty 'jnats.jar', jar.archiveFile.get().asFile.absolutePath
     useJUnitPlatform()
     maxHeapSize = "2g"
     testLogging {
