@@ -21,6 +21,9 @@ import java.util.List;
 
 /**
  * Allows the developer to provide the list of servers to try for connecting/reconnecting
+ * <p>A {@code tls://} or {@code wss://} url that the pool hands out, or holds in {@link #getServerList()}, turns TLS
+ * on for the connection, for every later attempt to any server; see
+ * {@link #acceptDiscoveredUrls(List, NatsUri)} for the rule.</p>
  */
 public interface ServerPool {
 
@@ -62,6 +65,25 @@ public interface ServerPool {
      * A discovered server is sent the credentials used for the server that reported it; the pool may save
      * the origin's user info on it for that purpose, see {@link NatsUri#withInheritedUserInfo(String)}.
      * The default implementation ignores the origin and calls {@link #acceptDiscoveredUrls(List)}.
+     * <p>TLS follows the urls the pool hands out. When the pool hands out a {@code tls://} or {@code wss://} url, or
+     * holds one in {@link #getServerList()}, and the connection does not use TLS yet, the connection starts using TLS,
+     * with {@code SSLContext.getDefault()} and certificate verification on when its options have no SSL context, for
+     * that attempt and every later one, to any server, {@code nats://} included. Nothing turns it off, and the options
+     * are not changed. So a pool that mixes {@code nats://} and {@code tls://} urls uses TLS for every server; servers
+     * that need different TLS belong to separate connections. Once the connection uses TLS, a {@code ws://} url is
+     * rejected, see {@link #serverRejected(NatsUri)}. An {@code opentls://} url never creates the trust-all context:
+     * without a context on the connection it is rejected, with one it is dialed with that context.</p>
+     * <p>The entries passed here from an INFO that arrived without TLS are remembered for the pool instance, shared by
+     * every connection that uses it, since a pool set in the options serves every connection made from them. Once a
+     * connection uses TLS, it does not dial such a server, whatever url the pool built for it, when the name its
+     * certificate would be verified against came without TLS as well: a host name, an ip address with no name to
+     * inherit, or an ip address whose inherited name was itself learned without TLS. An ip address that inherited the
+     * name of a configured server is dialed and verified against that name, and a server whose host is the host of a
+     * server in the connection's options is dialed. A skipped server is reported through
+     * {@link ErrorListener#discoveredServerSkipped(Connection, String, String)} and is not rejected: the pool may keep
+     * it, and it becomes usable once an INFO that arrives over TLS names it. {@code tlsVerifyHostname(false)} lifts
+     * the skip. An SSL context in the options, {@code tlsServerName} or {@code tlsVerifyDiscoveredByIp} keeps TLS on
+     * from the first attempt, so nothing is learned without TLS.</p>
      * @param discoveredServers the list of discovered servers, each as {@code host:port}
      * @param origin the server whose INFO supplied the list, or null when it is not known
      * @return true if there were any unknown servers provided
@@ -79,6 +101,8 @@ public interface ServerPool {
 
     /**
      * Get the next server to try to connect to.
+     * A {@code tls://} or {@code wss://} url turns TLS on for the connection, see
+     * {@link #acceptDiscoveredUrls(List, NatsUri)}.
      * @return the next server Nuri or null if the pool is empty.
      */
     @Nullable
@@ -123,10 +147,12 @@ public interface ServerPool {
     void connectFailed(@NonNull NatsUri nuri);
 
     /**
-     * The connection will never attempt the server, because it cannot be used with the options:
-     * for example a plain ws:// server when the options carry an SSL context, since a plain websocket
-     * is never upgraded to TLS. The connection has already taken the server from the pool and goes on
-     * to the next one. The pool should stop supplying the server, including when it is discovered again.
+     * The connection will never attempt the server, because it cannot be used with the TLS of the connection:
+     * a plain ws:// server once the connection uses TLS, by the SSL context of the options or because a tls:// or
+     * wss:// url from the pool turned TLS on, since a plain websocket is never upgraded to TLS; or an opentls:// url
+     * when the connection has no SSL context, since a url from the pool never creates the trust-all context. The
+     * connection has already taken the server from the pool and goes on to the next one. The pool should stop
+     * supplying the server, including when it is discovered again, as the default pool does.
      * The default implementation does nothing. A pool that keeps supplying it does not make the connection
      * attempt it: when the pool supplies a rejected server again and has supplied nothing usable since,
      * the connection ends that connect or reconnect.
@@ -135,7 +161,14 @@ public interface ServerPool {
     default void serverRejected(@NonNull NatsUri nuri) {}
 
     /**
-     * Get the list of servers known to the pool. Purely informational
+     * Get the list of servers known to the pool. Purely informational, except that, while the connection does not use
+     * TLS, it reads the list when it starts to connect, each time the pool hands out a server and before a reconnect
+     * dials one: a {@code tls://} or {@code wss://} url in it turns TLS on for the connection, see
+     * {@link #acceptDiscoveredUrls(List, NatsUri)}, and a server the list held when the pool handed it out, but no
+     * longer holds when a reconnect is about to dial it, after any wait, is not dialed. The list never turns TLS off.
+     * Once the connection uses TLS, from the options or from a url, the list is not read. A list that cannot be read
+     * never turns TLS on, and after the wait it does not stop the dial: whether the server is still listed cannot be
+     * told.
      * @return the list of servers
      */
     @NonNull

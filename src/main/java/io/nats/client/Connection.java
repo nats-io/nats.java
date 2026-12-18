@@ -566,6 +566,10 @@ public interface Connection extends AutoCloseable {
     /**
      * the url used for the current connection, or null if disconnected. The url carries the credentials it was
      * configured with, if any; for a log, an event or an error use {@link #getConnectedUrlRedacted()}.
+     * <p>The url is the server as the server pool handed it out, and its scheme does not show whether the connection
+     * uses TLS: once a {@code tls://} or {@code wss://} url from a custom {@link ServerPool} turned TLS on for the
+     * connection, a {@code nats://} server is reached over TLS too. {@link Options#isTLSRequired()} does not show it
+     * either.</p>
      * @return the url string
      */
     @Nullable

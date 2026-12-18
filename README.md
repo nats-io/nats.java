@@ -213,6 +213,21 @@ rather than shrinking the general `executor`.
 
 ## Recent Version Notes
 
+### Version 2.27.1 A tls or wss url from a server pool turns TLS on
+
+Starting with 2.27.1, a `tls://` or `wss://` url that a custom `ServerPool` hands out turns TLS on for the connection. Before, when the options had no SSLContext, such a url was dialed in plaintext, credentials included. Now, when the pool hands out a `tls` or `wss` url, or holds one in `getServerList()`, the connection uses TLS with `SSLContext.getDefault()`, certificate verification on, for that attempt and every later one, to every server. Nothing turns it off. A connection whose options have an SSLContext keeps it for every server, as before.
+
+What you may notice:
+
+1. A custom pool that mixes `nats://` and `tls://` urls now uses TLS for every server, the `nats://` ones included, from the first attempt when its list holds the `tls://` url. Servers that need different TLS belong to separate connections.
+2. A `tls://` url for a server without TLS fails the attempt with "SSL connection wanted by client." before anything is sent; before, the client connected in plaintext.
+3. Once TLS is on, a `ws://` url from the pool is rejected and reported through the error listener's `serverRejected`. An `opentls://` url from a pool never creates the trust-all context: without a context on the connection it is rejected the same way, and once a `tls://` or `wss://` url has turned TLS on it is dialed with the default context; call `opentls()` on the options builder for the trust-all context.
+4. Once TLS is on, a server the cluster advertised without TLS, to this connection or to another one that uses the same pool instance, is not dialed when the name it would be verified against came without TLS. It is reported through `discoveredServerSkipped` and used once an INFO received over TLS names it.
+5. `getOptions().isTLSRequired()` and `getConnectedUrl()` do not show TLS that a pool url turned on: the options are not changed, since they can be shared between connections.
+6. A custom `DataPort` that does not extend `SocketDataPort` cannot be given the default context, so once a pool url turns TLS on its attempts fail; set an SSLContext in the options.
+
+A pool that hands out and lists only `nats://` and `ws://` urls keeps the connection without TLS, but two things change for it: the connection reads its `getServerList()` while TLS is off, each time it hands out a server, and a server it listed when it handed it out but stopped listing during the wait before a reconnect round is not dialed. A connection whose options have an SSLContext does not read the list. The full rule is in [TLS configuration](docs/TLS_CONFIGURATION.md), section 1.
+
 ### Version 2.27.0 Hostname Verification On By Default
 
 Starting with 2.27.0, the client checks that the certificate a server presents was issued for the host in the url you connect with. Before 2.27.0 it did not: any certificate your trust store accepted was accepted for any host, and `opentls` accepted any certificate at all. The check applies to every TLS connection, including `opentls`, and to servers the client discovers from the cluster, not only the ones in your options.
@@ -760,6 +775,8 @@ When options are built, the SSLContext will be accepted or created in the follow
 
 When the options end up with an SSLContext by any of these routes, a bootstrap server with the `ws` scheme is rejected when the options are built, because a `ws` connection is never upgraded to TLS. Use `wss` for that server. A server the cluster advertises in `connect_urls` is dialed the way the server that advertised it was dialed, with the same transport and the same TLS; an entry that carries a scheme of its own, `ws://` or any other, is skipped and reported through the error listener's `discoveredServerSkipped`. A `ws` server a custom `ServerPool` hands out is skipped when the pool hands it out, reported through `serverRejected`, and handed back to the pool; see [TLS configuration](docs/TLS_CONFIGURATION.md).
 
+Without an SSLContext in the options, a `tls` or `wss` url that a custom `ServerPool` hands out or lists turns TLS on for the connection, with `javax.net.ssl.SSLContext.getDefault()`, for every later attempt to any server; see [Version 2.27.1](#version-2271-a-tls-or-wss-url-from-a-server-pool-turns-tls-on).
+
 ### Publishing
 
 Once connected, publishing is accomplished via one of three methods:
@@ -1198,10 +1215,12 @@ However, the java client also needs a keystore and truststore.jks files for crea
 
 ### TLS client versus server checks
 
-When creating a connection, client TLS behavior is set while creating options.
-The client assumes TLS is requested if there is an SSLContext instance in the options. There are two ways one exists:
+When creating a connection, client TLS behavior is set while creating options, and by the urls a custom `ServerPool` hands out.
+The client requests TLS if there is an SSLContext instance in the options. There are two ways one exists:
 1. The user directly supplied one, or supplied the keystore and truststore it is built from
 2. A default one was created because `secure()`, `tlsFirst()` or `tlsServerName()` was called, or because a supplied server url has a secure protocol such as `tls`, `wss` or `opentls`
+
+Starting with 2.27.1, the client also requests TLS once a custom `ServerPool` hands out a `tls` or `wss` url, or holds one in `getServerList()`: the connection then uses `SSLContext.getDefault()` for that attempt and every later one, to every server, without changing the options. In the table, "tls requested" covers both. See [Version 2.27.1](#version-2271-a-tls-or-wss-url-from-a-server-pool-turns-tls-on).
 
 If there is a mismatch, the connection attempt fails, the failure is reported to the error listener, and the next server is tried. A mismatch is a failed attempt like any other: it counts toward `maxReconnects`, and the usual reconnect rules decide when the client stops trying. Without reconnect-on-connect, the initial connect throws "Unable to connect to NATS servers" after one pass over the servers, with the last attempt's failure, such as the mismatch, as its cause. With reconnect-on-connect, and on a reconnect, the client keeps trying, with the wait between rounds, until every server has reached `maxReconnects`, and then closes the connection; with `maxReconnects(-1)` it keeps trying.
 

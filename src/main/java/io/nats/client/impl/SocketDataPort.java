@@ -219,10 +219,15 @@ public class SocketDataPort implements DataPort {
     /**
      * Upgrade the port to SSL. If it is already secured, this is a no-op.
      * If the data port type doesn't support SSL it should throw an exception.
+     * The context is the one of the connection's attempt: the context of the options, or the default context when a
+     * tls:// or wss:// url from the server pool turned TLS on for the connection.
      */
     public void upgradeToSecure() throws IOException {
         Options options = connection.getOptions();
-        SSLContext context = options.getSslContext();
+        SSLContext context = connection.getAttemptTlsContext();
+        if (context == null) {
+            throw new IOException("TLS upgrade without an SSL context: the attempt does not use TLS");
+        }
 
         SSLSocketFactory factory = context.getSocketFactory();
         Duration timeout = options.getConnectionTimeout();
