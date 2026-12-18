@@ -304,6 +304,13 @@ public class ObjectStoreTests extends JetStreamTestBase {
 
         oso = ObjectStoreOptions.builder().jsRequestTimeout(Duration.ofSeconds(10)).build();
         assertEquals(Duration.ofSeconds(10), oso.getJetStreamOptions().getRequestTimeout());
+
+        assertTrue(ObjectStoreOptions.builder().build().isCleanupOnFailedPut());
+        oso = ObjectStoreOptions.builder().cleanupOnFailedPut(false).build();
+        assertFalse(oso.isCleanupOnFailedPut());
+        assertFalse(ObjectStoreOptions.builder(oso).build().isCleanupOnFailedPut());
+        assertTrue(ObjectStoreOptions.builder(oso).cleanupOnFailedPut(true).build().isCleanupOnFailedPut());
+        assertTrue(ObjectStoreOptions.builder(DEFAULT_JS_OPTIONS).build().isCleanupOnFailedPut());
     }
 
     private void assertOso(ObjectStoreOptions oso) {
@@ -542,6 +549,56 @@ public class ObjectStoreTests extends JetStreamTestBase {
             RuntimeException e = assertThrows(RuntimeException.class, () -> os.get("one-chunk", new ByteArrayOutputStream()));
             assertTrue(e.getMessage().contains(OsGetSizeMismatch.message()), e.toString());
         });
+    }
+
+    @Test
+    public void testFailedPutCleanup() throws Exception {
+        jsServer.run(nc -> {
+            String bucket = bucket();
+            nc.objectStoreManagement().create(ObjectStoreConfiguration.builder(bucket)
+                .storageType(StorageType.Memory)
+                .build());
+            JetStreamManagement jsm = nc.jetStreamManagement();
+            String streamName = "OBJ_" + bucket;
+
+            // default: the chunk the failed put already published is purged
+            ObjectStore os = nc.objectStore(bucket);
+            assertThrows(IOException.class, () -> os.put(ObjectMeta.builder("purged").chunkSize(4).build(), new FailsAfterFirstChunk()));
+            assertEquals(0, jsm.getStreamInfo(streamName).getStreamState().getMsgCount());
+
+            // explicitly on: same as the default
+            ObjectStore osOn = nc.objectStore(bucket, ObjectStoreOptions.builder().cleanupOnFailedPut(true).build());
+            assertThrows(IOException.class, () -> osOn.put(ObjectMeta.builder("purged-too").chunkSize(4).build(), new FailsAfterFirstChunk()));
+            assertEquals(0, jsm.getStreamInfo(streamName).getStreamState().getMsgCount());
+
+            // off: the chunk stays, and no meta refers to it
+            ObjectStore osOff = nc.objectStore(bucket, ObjectStoreOptions.builder().cleanupOnFailedPut(false).build());
+            assertThrows(IOException.class, () -> osOff.put(ObjectMeta.builder("kept").chunkSize(4).build(), new FailsAfterFirstChunk()));
+            assertEquals(1, jsm.getStreamInfo(streamName).getStreamState().getMsgCount());
+            assertNull(osOff.getInfo("kept"));
+            assertEquals(1, jsm.getStreamInfo(streamName, StreamInfoOptions.filterSubjects(NatsObjectStoreUtil.toChunkPrefix(bucket) + ">"))
+                .getStreamState().getSubjectCount());
+        });
+    }
+
+    // returns one chunk of 4 bytes, then fails, as a source can fail in the middle of a put
+    static class FailsAfterFirstChunk extends InputStream {
+        private boolean first = true;
+
+        @Override
+        public int read() throws IOException {
+            throw new IOException("read one byte");
+        }
+
+        @Override
+        public int read(byte[] b) throws IOException {
+            if (first) {
+                first = false;
+                Arrays.fill(b, (byte) 'x');
+                return b.length;
+            }
+            throw new IOException("source failed");
+        }
     }
 
     @Test
