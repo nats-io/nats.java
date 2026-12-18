@@ -25,10 +25,12 @@ import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadLocalRandom;
@@ -213,6 +215,57 @@ public class JetStreamPullTests extends JetStreamTestBase {
             iterator.hasNext(); // calling hasNext twice in a row is for coverage
             //noinspection ResultOfMethodCallIgnored
             iterator.hasNext(); // calling hasNext twice in a row is for coverage
+        });
+    }
+
+    @Test
+    public void testIterateNextContractPullBranch() throws Exception {
+        jsServer.run(nc -> {
+            JetStream js = nc.jetStream();
+            TestingStreamContainer tsc = new TestingStreamContainer(nc);
+            JetStreamSubscription sub = js.subscribe(tsc.subject(), PullSubscribeOptions.builder().build());
+            nc.flush(Duration.ofSeconds(1));
+
+            // pull branch: no messages buffered, so the pull request is issued by iterate()
+            // next() must fetch the message without a preceding hasNext() call [gh-1661]
+            jsPublish(js, tsc.subject(), "A", 1);
+            Iterator<Message> iterator = sub.iterate(1, Duration.ofSeconds(1));
+            Message first = iterator.next();
+            assertNotNull(first);
+            assertEquals("A1", new String(first.getData(), StandardCharsets.US_ASCII));
+
+            // exhausted: next() must throw NoSuchElementException, not return null [gh-1661]
+            assertThrows(NoSuchElementException.class, iterator::next);
+        });
+    }
+
+    @Test
+    public void testIterateNextContractFullyBuffered() throws Exception {
+        jsServer.run(nc -> {
+            JetStream js = nc.jetStream();
+            TestingStreamContainer tsc = new TestingStreamContainer(nc);
+            JetStreamSubscription sub = js.subscribe(tsc.subject(), PullSubscribeOptions.builder().build());
+            nc.flush(Duration.ofSeconds(1));
+
+            // fully buffered branch: the whole batch is already buffered, so iterate()
+            // must not issue a new pull request
+            jsPublish(js, tsc.subject(), "A", 1);
+            sub.pull(1);
+            long deadline = System.currentTimeMillis() + 10000;
+            while (sub.getPendingMessageCount() < 1) {
+                if (System.currentTimeMillis() > deadline) {
+                    fail("message was not buffered in time");
+                }
+                Thread.sleep(50);
+            }
+
+            Iterator<Message> iterator = sub.iterate(1, Duration.ofSeconds(1));
+            Message first = iterator.next();
+            assertNotNull(first);
+            assertEquals("A1", new String(first.getData(), StandardCharsets.US_ASCII));
+
+            // exhausted: next() must throw NoSuchElementException, not IndexOutOfBoundsException [gh-1661]
+            assertThrows(NoSuchElementException.class, iterator::next);
         });
     }
 
