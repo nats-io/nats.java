@@ -81,9 +81,12 @@ public interface ServerPool {
      * name of a configured server is dialed and verified against that name, and a server whose host is the host of a
      * server in the connection's options is dialed. A skipped server is reported through
      * {@link ErrorListener#discoveredServerSkipped(Connection, String, String)} and is not rejected: the pool may keep
-     * it, and it becomes usable once an INFO that arrives over TLS names it. {@code tlsVerifyHostname(false)} lifts
-     * the skip. An SSL context in the options, {@code tlsServerName} or {@code tlsVerifyDiscoveredByIp} keeps TLS on
-     * from the first attempt, so nothing is learned without TLS.</p>
+     * it, and it becomes usable once an INFO that arrives over TLS names it. A report over TLS is permanent: the
+     * server gains TLS, and no later INFO without TLS, on any connection of the pool, takes it away. Any SSL context
+     * counts as TLS here, a trust-all one included, so do not share one pool instance between a connection that
+     * trusts all certificates and connections that verify them. {@code tlsVerifyHostname(false)} lifts the skip. An
+     * SSL context in the options, {@code tlsServerName} or {@code tlsVerifyDiscoveredByIp} keeps TLS on from the first
+     * attempt, so the connection learns nothing without TLS.</p>
      * @param discoveredServers the list of discovered servers, each as {@code host:port}
      * @param origin the server whose INFO supplied the list, or null when it is not known
      * @return true if there were any unknown servers provided

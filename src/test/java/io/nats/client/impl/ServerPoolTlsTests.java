@@ -1132,4 +1132,47 @@ public class ServerPoolTlsTests extends TestBase {
             }
         }
     }
+
+    @Test
+    public void testAServerLearnedOverTlsIsNotTakenAwayByALaterReportWithoutTls() throws Exception {
+        // One pool, two connections. X uses TLS and learns h.test from an INFO over TLS. Y, without TLS, later gets a
+        // plaintext INFO naming h.test too. The first report decides: X still dials h.test, and nothing is skipped
+        Certificates certificates = new Certificates("h.test", true);
+        try (SniTestServer h = new SniTestServer(certificates, false, Collections.emptyList(), true)) {
+            String hEntry = "h.test:" + h.port();
+            String hUrl = "tls://" + hEntry;
+            try (SniTestServer seed = new SniTestServer(certificates, false, Collections.singletonList(hEntry), true)) {
+                PlainServer plain = new PlainServer(Collections.singletonList(hEntry));
+                try {
+                    String seedUrl = "tls://127.0.0.1:" + seed.port(); // verified against its address
+                    String plainUrl = "nats://p.test:" + plain.port();
+                    // the pool hands X the seed, Y the plaintext server, then h.test once X has learned it; its list
+                    // holds nothing, so Y stays without TLS
+                    ScratchPool pool = new ScratchPool(seedUrl, plainUrl).resolving("h.test", "p.test").listing();
+                    pool.discoveredScheme = "tls";
+                    ListenerForTesting xListener = new ListenerForTesting();
+                    Options xOptions = noTlsOptions(pool, xListener).server(seedUrl)
+                        .sslContext(certificates.clientContext()).maxReconnects(-1).build();
+                    Options yOptions = noTlsOptions(pool, new ListenerForTesting()).server(plainUrl).maxReconnects(0).build();
+                    try (Connection x = Nats.connect(xOptions)) {
+                        assertEquals(seedUrl, x.getConnectedUrl());
+                        assertTrue(eventually(5000, () -> pool.servers.contains(uri(hUrl))), pool.servers.toString());
+                        try (Connection y = Nats.connect(yOptions)) {
+                            assertEquals(plainUrl, y.getConnectedUrl());
+                            assertTrue(eventually(5000, () -> plain.received.toString().contains("PING")));
+                            Thread.sleep(200); // the plaintext INFO was handled before the connect returned
+                            x.forceReconnect(); // the pool hands h.test out next
+                            assertEquals(hUrl, x.getConnectedUrl());
+                            assertEquals("h.test", h.requestedName.get(2, TimeUnit.SECONDS));
+                            assertTrue(xListener.getDiscoveredServerSkippedEvents().isEmpty(),
+                                xListener.getDiscoveredServerSkippedEvents().toString());
+                        }
+                    }
+                }
+                finally {
+                    plain.close();
+                }
+            }
+        }
+    }
 }

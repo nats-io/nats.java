@@ -108,18 +108,30 @@ class NatsConnection implements Connection {
      * The record is the pool's, not a connection's: a pool set in the options is shared by every connection made from
      * them, so a server one connection learned without TLS is in the pool for the others too, which may use TLS from
      * their first attempt. Indexed by host, lower case, with the ports learned under it.
-     * <p>It has no bound. Dropping old entries would let whoever can change a plaintext INFO flood the record until the
-     * name they injected falls out of it and is trusted. It holds one entry for each address advertised without TLS to
-     * the connections of the pool.</p>
+     * <p>A report over TLS is permanent, across the connections of the pool: the server gains TLS, whether it was
+     * learned without TLS before or not, and no later report without TLS, which a tampered INFO on another connection
+     * could be, takes it away. Any SSL context counts as TLS, a trust-all one included: it cannot be told reliably,
+     * since a user can supply a trust-all context of their own, and treating it as plaintext would make an opentls
+     * connection skip its own discovered servers. Both sets are guarded by the record's lock.</p>
+     * <p>Neither set has a bound. Dropping old entries would let whoever can change a plaintext INFO flood the record
+     * until the name they injected falls out of it and is trusted. The servers learned over TLS are kept for the same
+     * reason: dropping one would let a plaintext report take it away again. The record holds one entry for each address
+     * advertised to the connections of the pool.</p>
      */
     static final class LearnedWithoutTls {
         private final Map<String, Set<Integer>> portsByHost = new HashMap<>();
+        private final Set<String> learnedOverTls = new HashSet<>(); // host:port, the host lower case
 
-        synchronized void add(String host, int port) {
-            portsByHost.computeIfAbsent(host, h -> new HashSet<>()).add(port);
+        // a report from an INFO that arrived without TLS: kept unless a connection of the pool learned it over TLS
+        synchronized void reportedWithoutTls(String host, int port) {
+            if (!learnedOverTls.contains(host + ":" + port)) {
+                portsByHost.computeIfAbsent(host, h -> new HashSet<>()).add(port);
+            }
         }
 
-        synchronized void remove(String host, int port) {
+        // a report from an INFO that arrived over TLS: the server gains TLS for good
+        synchronized void reportedOverTls(String host, int port) {
+            learnedOverTls.add(host + ":" + port);
             Set<Integer> ports = portsByHost.get(host);
             if (ports != null && ports.remove(port) && ports.isEmpty()) {
                 portsByHost.remove(host);
@@ -1022,18 +1034,19 @@ class NatsConnection implements Connection {
     }
 
     // Remembers the servers of the connect_urls of an INFO by the transport that INFO came on, in the record of the
-    // pool: one that arrived without TLS adds them to the servers learned without TLS, and one that arrived over TLS
-    // takes them out. Each entry is host:port as NatsUri.discoveredHostPort gives it. See skipReason
+    // pool: one that arrived without TLS adds them to the servers learned without TLS, unless a connection of the pool
+    // learned them over TLS, and one that arrived over TLS takes them out for good. Each entry is host:port as
+    // NatsUri.discoveredHostPort gives it. See LearnedWithoutTls and skipReason
     void recordDiscovered(List<String> hostPorts, boolean overTls) {
         for (String hostPort : hostPorts) {
             int colon = hostPort.lastIndexOf(':');
             String host = hostPort.substring(0, colon).toLowerCase();
             int port = Integer.parseInt(hostPort.substring(colon + 1));
             if (overTls) {
-                learnedWithoutTls.remove(host, port);
+                learnedWithoutTls.reportedOverTls(host, port);
             }
             else {
-                learnedWithoutTls.add(host, port);
+                learnedWithoutTls.reportedWithoutTls(host, port);
             }
         }
     }

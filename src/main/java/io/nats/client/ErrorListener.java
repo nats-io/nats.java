@@ -177,8 +177,9 @@ public interface ErrorListener {
      * Called once per skipped entry, each time an INFO carries it. Not called when the options ignore discovered
      * servers, since the connection then uses no entry; the pool still receives the list.
      * <p>Also called when the server pool hands out a server that was learned from an INFO that arrived without TLS,
-     * by this connection or another one that uses the same pool instance, while the connection uses TLS, and the name
-     * its certificate would be verified against came without TLS as well; see
+     * by this connection or another one that uses the same pool instance, and no connection of the pool learned it
+     * over TLS, while the connection uses TLS, and the name its certificate would be verified against came without TLS
+     * as well; see
      * {@link ServerPool#acceptDiscoveredUrls(java.util.List, io.nats.client.support.NatsUri)}. The server is not
      * dialed and stays in the pool; the entry is then its {@code host:port}. Called the first time the pool hands it
      * out in a connect or a reconnect.</p>
