@@ -153,8 +153,9 @@ public interface ErrorListener {
 
     /**
      * Called by the connection when the server pool supplied a server that the connection will never attempt,
-     * because it cannot be used with the options: for example a plain ws:// server when the options carry
-     * an SSL context, since a plain websocket is never upgraded to TLS. The connection goes on to the next
+     * because it cannot be used with the TLS of the connection: a plain ws:// server once the connection uses TLS,
+     * since a plain websocket is never upgraded to TLS, or an opentls:// url when the connection has no SSL context,
+     * since a url from the pool never creates the trust-all context. The connection goes on to the next
      * server, and the pool is told through ServerPool.serverRejected so it stops supplying the server.
      *
      * @param conn The connection that rejected the server
@@ -175,6 +176,13 @@ public interface ErrorListener {
      * an entry is dropped without a report.
      * Called once per skipped entry, each time an INFO carries it. Not called when the options ignore discovered
      * servers, since the connection then uses no entry; the pool still receives the list.
+     * <p>Also called when the server pool hands out a server that was learned from an INFO that arrived without TLS,
+     * by this connection or another one that uses the same pool instance, and no connection of the pool learned it
+     * over TLS, while the connection uses TLS, and the name its certificate would be verified against came without TLS
+     * as well; see
+     * {@link ServerPool#acceptDiscoveredUrls(java.util.List, io.nats.client.support.NatsUri)}. The server is not
+     * dialed and stays in the pool; the entry is then its {@code host:port}. Called the first time the pool hands it
+     * out in a connect or a reconnect.</p>
      *
      * @param conn The connection that received the INFO
      * @param entry The entry as the server sent it. The client did not accept it as a server, so escape it before

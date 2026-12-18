@@ -998,6 +998,21 @@ public class OptionsTests {
     }
 
     @Test
+    public void testConnectOptionsWithTheTlsOfTheConnection() throws Exception {
+        // a connection can use TLS without a context in its options, when a url from its server pool turned TLS on,
+        // so it says whether it requires TLS; the overloads without the flag take it from the options
+        NatsUri uri = new NatsUri("nats://localhost:4222");
+        Options plain = new Options.Builder().build();
+        Options secure = new Options.Builder().sslContext(SslTestingHelper.createTestSSLContext()).build();
+        assertTrue(plain.buildProtocolConnectOptionsString(uri, false, null).toString().contains("\"tls_required\":false"));
+        assertTrue(plain.buildProtocolConnectOptionsString(uri, false, null, true).toString().contains("\"tls_required\":true"));
+        assertTrue(secure.buildProtocolConnectOptionsString(uri, false, null).toString().contains("\"tls_required\":true"));
+        assertTrue(secure.buildProtocolConnectOptionsString(uri, false, null, false).toString().contains("\"tls_required\":false"));
+        assertEquals(plain.buildProtocolConnectOptionsString(uri, true, null).toString(),
+            plain.buildProtocolConnectOptionsString(uri, true, null, false).toString());
+    }
+
+    @Test
     public void testAuthConnectOptions() {
         Options o = new Options.Builder().userInfo("hello".toCharArray(), "world".toCharArray()).build();
         String expectedNoAuth = "{\"lang\":\"java\",\"version\":\"" + Nats.CLIENT_VERSION + "\""
