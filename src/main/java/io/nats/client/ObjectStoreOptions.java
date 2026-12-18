@@ -1,4 +1,4 @@
-// Copyright 2022 The NATS Authors
+// Copyright 2022-2026 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at:
@@ -19,8 +19,20 @@ package io.nats.client;
  */
 public class ObjectStoreOptions extends FeatureOptions {
 
+    private final boolean cleanupOnFailedPut;
+
     private ObjectStoreOptions(Builder b) {
         super(b);
+        cleanupOnFailedPut = b.cleanupOnFailedPut;
+    }
+
+    /**
+     * Whether a put that fails purges the chunks it already published before it throws.
+     * Defaults to true.
+     * @return true if a failed put purges its chunks
+     */
+    public boolean isCleanupOnFailedPut() {
+        return cleanupOnFailedPut;
     }
 
     /**
@@ -55,6 +67,8 @@ public class ObjectStoreOptions extends FeatureOptions {
      */
     public static class Builder extends FeatureOptions.Builder<Builder, ObjectStoreOptions> {
 
+        private boolean cleanupOnFailedPut = true;
+
         @Override
         protected Builder getThis() {
             return this;
@@ -73,6 +87,25 @@ public class ObjectStoreOptions extends FeatureOptions {
          */
         public Builder(ObjectStoreOptions oso) {
             super(oso);
+            if (oso != null) {
+                cleanupOnFailedPut = oso.cleanupOnFailedPut;
+            }
+        }
+
+        /**
+         * Sets whether a put that fails purges the chunks it already published before it throws.
+         * Defaults to true.
+         * <p>The purge is a JetStream API request to the bucket stream, so when the put failed because
+         * the stream did not respond, the purge can wait up to another request timeout before the
+         * original exception is thrown. With false, the put throws right away and the chunks of the
+         * failed put stay in the stream; no object info refers to them, so the application is
+         * responsible for purging them later.</p>
+         * @param cleanupOnFailedPut false to skip the purge
+         * @return the builder
+         */
+        public Builder cleanupOnFailedPut(boolean cleanupOnFailedPut) {
+            this.cleanupOnFailedPut = cleanupOnFailedPut;
+            return this;
         }
 
         /**

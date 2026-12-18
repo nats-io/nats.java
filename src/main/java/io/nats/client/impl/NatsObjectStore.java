@@ -33,6 +33,7 @@ import static io.nats.client.support.NatsObjectStoreUtil.*;
 public class NatsObjectStore extends NatsFeatureBase implements ObjectStore {
 
     private final ObjectStoreOptions oso;
+    private final boolean cleanupOnFailedPut;
     private final String bucketName;
     private final String rawChunkPrefix;
     private final String rawMetaPrefix;
@@ -40,6 +41,7 @@ public class NatsObjectStore extends NatsFeatureBase implements ObjectStore {
     NatsObjectStore(String bucketName, NatsConnection connection, ObjectStoreOptions oso, NatsJetStreamManagement jsm) throws IOException {
         super(connection, oso, jsm);
         this.oso = oso;
+        cleanupOnFailedPut = oso == null || oso.isCleanupOnFailedPut();
         this.bucketName = Validator.validateBucketName(bucketName, true);
         streamName = toStreamName(bucketName);
         rawChunkPrefix = toChunkPrefix(bucketName);
@@ -134,10 +136,12 @@ public class NatsObjectStore extends NatsFeatureBase implements ObjectStore {
                 .build());
         }
         catch (IOException | JetStreamApiException | NoSuchAlgorithmException e) {
-            try {
-                jsm.purgeStream(streamName, PurgeOptions.subject(rawChunkSubject(nuid)));
+            if (cleanupOnFailedPut) {
+                try {
+                    jsm.purgeStream(streamName, PurgeOptions.subject(rawChunkSubject(nuid)));
+                }
+                catch (Exception ignore) {}
             }
-            catch (Exception ignore) {}
             throw e;
         }
         finally {
