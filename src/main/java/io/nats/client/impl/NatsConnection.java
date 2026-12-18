@@ -65,8 +65,6 @@ class NatsConnection implements Connection {
     protected DataPort dataPort;
     // the data port of an attempt in progress, from its connect until the attempt ends, so that close() can end it
     private volatile DataPort attemptDataPort;
-    // the TLS mismatch the current attempt failed with, null when it did not; see upgradeToSecureIfNeeded
-    private volatile String attemptTlsMismatch;
     // true while the INFO read in plaintext before a TLS upgrade is handled; see readInitialInfo and handleInfo
     private volatile boolean infoBeforeTlsUpgrade;
     // why the last connection attempt failed, the cause of the exception a failed connect throws; see tryToConnect
@@ -265,8 +263,6 @@ class NatsConnection implements Connection {
 
         Set<NatsUri> failList = new HashSet<>();
         boolean keepGoing = true;
-        String tlsMismatch = null;               // the mismatch of the last attempt that failed with one
-        boolean everyAttemptTlsMismatch = true;  // false once an attempt failed for another reason
         Set<NatsUri> pass = new HashSet<>();    // the servers tried in this one pass over the pool
         NatsUri cur;
         // A rejected server, mapped to the count of usable servers handed out when it was last supplied.
@@ -305,11 +301,10 @@ class NatsConnection implements Connection {
                     break; // closed while the lookup ran, or before it could start
                 }
                 // ADR-40, connection timeout: a lookup that fails, runs out of time or cannot be started is a failed
-                // attempt of this server, reported and counted as one and never a TLS mismatch; the server joins the
-                // fail list below. Nothing was dialed, so the attempt has no status events
+                // attempt of this server, reported and counted as one; the server joins the fail list below. Nothing
+                // was dialed, so the attempt has no status events
                 processException(e);
                 connectFailure = e;
-                everyAttemptTlsMismatch = false;
                 resolvedList = Collections.emptyList();
             }
             // ADR-40, connection timeout: a name that resolves to several addresses is one attempt, and the
@@ -322,7 +317,6 @@ class NatsConnection implements Connection {
                 }
                 connectError.set(null); // new on each attempt
                 connectFailure = null;
-                attemptTlsMismatch = null;
 
                 timeTraceLogger.trace("setting status to connecting");
                 updateStatus(Status.CONNECTING, resolved, cur);
@@ -344,13 +338,6 @@ class NatsConnection implements Connection {
                 if (this.isAuthenticationError(err)) {
                     this.serverAuthErrors.put(resolved, err);
                 }
-
-                if (attemptTlsMismatch == null) {
-                    everyAttemptTlsMismatch = false;
-                }
-                else {
-                    tlsMismatch = attemptTlsMismatch;
-                }
             }
 
             if (!isConnected() && !isClosed()) {
@@ -360,13 +347,6 @@ class NatsConnection implements Connection {
         }
 
         if (!isConnected() && !isClosed()) {
-            if (tlsMismatch != null && everyAttemptTlsMismatch) {
-                // One round over the whole server list, and every attempt failed with the TLS mismatch between the
-                // options and the server. The options are the same for every server, so retrying cannot help.
-                timeTraceLogger.trace("every server failed with a TLS mismatch, closing");
-                close();
-                throw new IOException(tlsMismatch + " Every server of the connection failed with this TLS mismatch, so the connection was closed without retrying: " + redacted(failList));
-            }
             if (reconnectOnConnect) {
                 timeTraceLogger.trace("trying to reconnect on connect");
                 reconnectImpl(); // call the impl here otherwise the tryingToConnect guard will block the behavior
@@ -545,8 +525,6 @@ class NatsConnection implements Connection {
 
     protected void reconnectImplConnect() throws InterruptedException {
         int totalRounds = 0;
-        int roundAttempts = 0;                  // attempts made in the current round over the pool
-        boolean roundAllTlsMismatch = true;     // false once an attempt of the round failed for another reason
         Set<NatsUri> round = new HashSet<>();   // the servers handed out in the current round over the pool
         NatsUri cur;
         // see connect: a rejected server, mapped to the count of usable servers handed out when it was last supplied
@@ -574,13 +552,6 @@ class NatsConnection implements Connection {
                 // went around the pool an entire time: a server handed out in this round came back. The round ends on
                 // any server returning, not only on its first one, so the wait between rounds holds when that server
                 // left the pool through its attempt limit or an INFO that pruned it (ADR-40, reconnect process)
-                if (roundAttempts > 0 && roundAllTlsMismatch) {
-                    // every server failed with the TLS mismatch between the options and the server,
-                    // retrying cannot help; the caller closes the connection
-                    return;
-                }
-                roundAttempts = 0;
-                roundAllTlsMismatch = true;
                 round.clear();
                 invokeReconnectDelayHandler(++totalRounds);
             }
@@ -596,11 +567,9 @@ class NatsConnection implements Connection {
                 if (isClosed()) {
                     return; // closed while the lookup ran, or before it could start
                 }
-                // a failed lookup is a failed attempt of this server, see connectImpl; it counts toward the round
+                // a failed lookup is a failed attempt of this server, see connectImpl
                 processException(e);
                 connectFailure = e;
-                roundAttempts++;
-                roundAllTlsMismatch = false;
                 resolvedList = Collections.emptyList();
             }
             long attemptStart = NatsSystemClock.nanoTime(); // one budget for all the addresses of the name, see connectImpl
@@ -610,7 +579,6 @@ class NatsConnection implements Connection {
                 }
                 connectError.set(null); // reset on each loop
                 connectFailure = null;
-                attemptTlsMismatch = null;
                 if (isDisconnectingOrClosed() || this.isClosing()) {
                     return;
                 }
@@ -635,11 +603,6 @@ class NatsConnection implements Connection {
                         return; // double auth error
                     }
                     serverAuthErrors.put(resolved, err);
-                }
-
-                roundAttempts++;
-                if (attemptTlsMismatch == null) {
-                    roundAllTlsMismatch = false;
                 }
             }
 
@@ -994,21 +957,17 @@ class NatsConnection implements Connection {
                 // required  | isTLSRequired()     | ok
                 // available | isTLSRequired()     | ok
                 // neither   | isTLSRequired()     | mismatch
-                // A mismatch fails the attempt and the next server is tried, since a single server can be
-                // misconfigured. The options decide TLS for every server, so once every server of one round
-                // over the list has failed with the mismatch, retrying cannot help and the connect and
-                // reconnect loops close the connection instead. See connectImpl and reconnectImplConnect.
+                // A mismatch fails the attempt like any other failure: it is reported, the next server is tried,
+                // and the usual reconnect rules apply.
                 ServerInfo serverInfo = getServerInfo();
                 if (options.isTLSRequired()) {
                     if (!serverInfo.isTLSRequired() && !serverInfo.isTLSAvailable()) {
-                        attemptTlsMismatch = "SSL connection wanted by client.";
-                        throw new IOException(attemptTlsMismatch);
+                        throw new IOException("SSL connection wanted by client.");
                     }
                     dataPort.upgradeToSecure();
                 }
                 else if (serverInfo.isTLSRequired()) {
-                    attemptTlsMismatch = "SSL required by server.";
-                    throw new IOException(attemptTlsMismatch);
+                    throw new IOException("SSL required by server.");
                 }
             }
         }

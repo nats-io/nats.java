@@ -397,22 +397,23 @@ public class TLSConnectTests extends TestBase {
     }
 
     @Test
-    public void testTlsMismatchWithEveryServerClosesWithoutRetrying() throws Exception {
-        // The options decide whether the client uses TLS, for every server of the connection. When every server of
-        // one round over the list fails with a TLS mismatch, retrying cannot help: the connect closes the connection
-        // and throws, without reconnecting on connect.
+    public void testTlsMismatchWithEveryServerFailsTheConnectAfterOnePass() throws Exception {
+        // A TLS mismatch fails the attempt like any other failure. Without reconnect on connect, the connect fails
+        // after one pass over the servers, the mismatch of the last attempt being the cause.
         try (NatsTestServer tls = new NatsTestServer("src/test/resources/tls.conf", false);
              NatsTestServer tls2 = new NatsTestServer("src/test/resources/tls.conf", false);
              NatsTestServer plain = new NatsTestServer();
              NatsTestServer plain2 = new NatsTestServer()) {
             // the servers require TLS, the options have no context
-            _testTlsMismatchWithEveryServer(new Options.Builder(), tls, tls2, "SSL required by server.");
+            _testTlsMismatchFailsTheConnect(new Options.Builder(), tls, tls2, "SSL required by server.");
             // the servers have no TLS, the options have a context
-            _testTlsMismatchWithEveryServer(new Options.Builder().sslContext(SslTestingHelper.createTestSSLContext()), plain, plain2, "SSL connection wanted by client.");
+            _testTlsMismatchFailsTheConnect(new Options.Builder().sslContext(SslTestingHelper.createTestSSLContext()),
+                plain, plain2, "SSL connection wanted by client.");
         }
     }
 
-    private static void _testTlsMismatchWithEveryServer(Options.Builder builder, NatsTestServer s1, NatsTestServer s2, String mismatch) {
+    private static void _testTlsMismatchFailsTheConnect(Options.Builder builder, NatsTestServer s1, NatsTestServer s2,
+                                                        String mismatch) {
         ListenerForTesting listener = new ListenerForTesting();
         Options options = builder
             .servers(new String[]{s1.getURI(), s2.getURI()})
@@ -423,17 +424,81 @@ public class TLSConnectTests extends TestBase {
             .errorListener(listener)
             .build();
 
+        IOException e = assertThrows(IOException.class, () -> Nats.connect(options));
+        assertTrue(e.getMessage().startsWith("Unable to connect to NATS servers"), e.getMessage());
+        assertNotNull(e.getCause(), "the mismatch is the cause");
+        assertEquals(mismatch, e.getCause().getMessage());
+        // one attempt per server, each reported
+        assertMismatches(listener, mismatch, 2);
+    }
+
+    @Test
+    public void testTlsMismatchWithEveryServerReconnectsOnConnectUntilTheLimit() throws Exception {
+        // With reconnect on connect, a TLS mismatch with every server does not end the connect: it goes on as a
+        // reconnect, with the wait between rounds, until every server reached maxReconnects, and then returns the
+        // closed connection.
+        try (NatsTestServer tls = new NatsTestServer("src/test/resources/tls.conf", false);
+             NatsTestServer tls2 = new NatsTestServer("src/test/resources/tls.conf", false);
+             NatsTestServer plain = new NatsTestServer();
+             NatsTestServer plain2 = new NatsTestServer()) {
+            // the servers require TLS, the options have no context
+            _testTlsMismatchReconnectsOnConnect(new Options.Builder(), tls, tls2, "SSL required by server.");
+            // the servers have no TLS, the options have a context
+            SSLContext context = SslTestingHelper.createTestSSLContext();
+            _testTlsMismatchReconnectsOnConnect(new Options.Builder().sslContext(context),
+                plain, plain2, "SSL connection wanted by client.");
+        }
+    }
+
+    private static void _testTlsMismatchReconnectsOnConnect(Options.Builder builder,
+                                                            NatsTestServer s1, NatsTestServer s2,
+                                                            String mismatch) throws Exception {
+        ListenerForTesting listener = new ListenerForTesting();
+        long reconnectWaitMillis = 300;
+        Options options = builder
+            .servers(new String[]{s1.getURI(), s2.getURI()})
+            .noRandomize()
+            .maxReconnects(2)
+            .reconnectWait(Duration.ofMillis(reconnectWaitMillis))
+            .connectionListener(listener)
+            .errorListener(listener)
+            .build();
+
         long start = System.nanoTime();
-        IOException e = assertThrows(IOException.class, () -> Nats.connectReconnectOnConnect(options));
+        Connection nc = Nats.connectReconnectOnConnect(options); // does not throw
         long elapsedMillis = (System.nanoTime() - start) / 1_000_000;
-        assertTrue(e.getMessage().startsWith(mismatch), e.getMessage());
-        assertTrue(elapsedMillis < 1000, "closed after one round, not after a reconnect wait: " + elapsedMillis + " ms");
-        // one attempt per server and no reconnect round
-        assertEquals(2, countMismatches(listener, mismatch), listener.getExceptions().toString());
+        assertEquals(Connection.Status.CLOSED, nc.getStatus());
+        // each server: the attempt of the connect pass, then maxReconnects attempts in the reconnect rounds
+        assertMismatches(listener, mismatch, 6);
+        // the first reconnect round starts at once, the second one after the wait
+        assertTrue(elapsedMillis >= reconnectWaitMillis,
+            "the reconnect waited between its rounds: " + elapsedMillis + " ms");
+    }
+
+    // waits for the reports, which are delivered on the callback executor, then checks their count
+    private static void assertMismatches(ListenerForTesting listener, String mismatch, long expected) {
+        awaitMismatches(listener, mismatch, expected, 5000);
+        assertEquals(expected, countMismatches(listener, mismatch),
+            () -> new ArrayList<>(listener.getExceptions()).toString());
+    }
+
+    // waits until at least the given number of attempts were reported as failed with the mismatch, or the time is up
+    private static boolean awaitMismatches(ListenerForTesting listener, String mismatch, long atLeast,
+                                           long timeoutMillis) {
+        long end = System.currentTimeMillis() + timeoutMillis;
+        while (countMismatches(listener, mismatch) < atLeast) {
+            if (System.currentTimeMillis() > end) {
+                return false;
+            }
+            sleep(10);
+        }
+        return true;
     }
 
     private static long countMismatches(ListenerForTesting listener, String mismatch) {
-        return listener.getExceptions().stream().filter(x -> String.valueOf(x.getMessage()).contains(mismatch)).count();
+        // a copy, since the reports are added on the callback executor
+        List<Exception> exceptions = new ArrayList<>(listener.getExceptions());
+        return exceptions.stream().filter(x -> x != null && String.valueOf(x.getMessage()).contains(mismatch)).count();
     }
 
     @Test
@@ -472,8 +537,8 @@ public class TLSConnectTests extends TestBase {
 
     @Test
     public void testTlsMismatchNextToAnUnreachableServerKeepsReconnecting() throws Exception {
-        // An unreachable server is not a mismatch, it may come back: the round is not conclusive and the normal
-        // reconnect rules apply, so the reconnect budget is used before the connection closes.
+        // A mismatch and an unreachable server are both failed attempts: the reconnect budget is used before the
+        // connection closes.
         ListenerForTesting listener = new ListenerForTesting();
         try (NatsTestServer tls = new NatsTestServer("src/test/resources/tls.conf", false)) {
             Options options = new Options.Builder()
@@ -494,16 +559,17 @@ public class TLSConnectTests extends TestBase {
     }
 
     @Test
-    public void testServerStartsRequiringTlsClientHasNoContextClosesOnReconnect() throws Exception {
-        // A connected client without an SSL context meets a server that requires TLS on reconnect. The pool has that
-        // one server, so one attempt is a full round: the reconnect stops and the connection is closed, however many
-        // reconnects remain.
+    public void testServerStartsRequiringTlsClientHasNoContextReconnectsUntilTheLimit() throws Exception {
+        // A connected client without an SSL context meets a server that requires TLS on reconnect. The mismatch fails
+        // each attempt like any other failure: the reconnect goes on, with the wait between rounds, until the server
+        // reached maxReconnects, and then the connection closes.
         ListenerForTesting listener = new ListenerForTesting();
         try (NatsTestServer ts = new NatsTestServer()) {
+            long reconnectWaitMillis = 100;
             Options options = new Options.Builder()
                 .server(ts.getURI())
-                .maxReconnects(10)
-                .reconnectWait(Duration.ofMillis(100))
+                .maxReconnects(3)
+                .reconnectWait(Duration.ofMillis(reconnectWaitMillis))
                 .connectionListener(listener)
                 .errorListener(listener)
                 .build();
@@ -514,13 +580,65 @@ public class TLSConnectTests extends TestBase {
 
             conn.serverType = SERVER_CLAIMS_TLS_REQUIRED;
             listener.prepForStatusChange(Events.CLOSED);
+            long start = System.nanoTime();
             conn.forceReconnect();
             assertTrue(listener.waitForStatusChange(5, TimeUnit.SECONDS));
+            long elapsedMillis = (System.nanoTime() - start) / 1_000_000;
             assertEquals(Connection.Status.CLOSED, conn.getStatus());
-            List<Exception> exceptions = listener.getExceptions();
-            long attempts = exceptions.stream().filter(x -> String.valueOf(x.getMessage()).contains("SSL required by server")).count();
-            assertEquals(1, attempts, exceptions.toString());
+            // the connect reset the server's count, so the reconnect has maxReconnects + 1 attempts, one per round
+            assertMismatches(listener, "SSL required by server.", 4);
+            // the first round starts at once, each of the other three after the wait
+            assertTrue(elapsedMillis >= 3 * reconnectWaitMillis,
+                "the reconnect waited between its rounds: " + elapsedMillis + " ms");
         }
+    }
+
+    @Test
+    public void testTlsMismatchIsRetriedUntilTheServerNoLongerRequiresTls() throws Exception {
+        // A TLS mismatch is a failed attempt and the server is tried again: once it no longer requires TLS, the client
+        // without an SSL context connects to it, on the connect with reconnect on connect and on a reconnect.
+        ListenerForTesting listener = new ListenerForTesting();
+        try (NatsTestServer ts = new NatsTestServer()) {
+            Options options = new Options.Builder()
+                .server(ts.getURI())
+                .maxReconnects(20)
+                .reconnectWait(Duration.ofMillis(100))
+                .connectionListener(listener)
+                .errorListener(listener)
+                .build();
+            String mismatch = "SSL required by server.";
+
+            // the connect with reconnect on connect: the server requires TLS for the first attempts
+            ProxyConnection conn = new ProxyConnection(options, SERVER_CLAIMS_TLS_REQUIRED);
+            Thread agree = stopClaimingTlsAfter(conn, listener, mismatch, 2);
+            conn.connect(true);
+            agree.join();
+            assertEquals(Connection.Status.CONNECTED, conn.getStatus());
+            long mismatches = countMismatches(listener, mismatch);
+            assertTrue(mismatches >= 2, () -> new ArrayList<>(listener.getExceptions()).toString());
+
+            // a reconnect: the server requires TLS again for some attempts
+            conn.serverType = SERVER_CLAIMS_TLS_REQUIRED;
+            agree = stopClaimingTlsAfter(conn, listener, mismatch, mismatches + 2);
+            conn.forceReconnect();
+            agree.join();
+            assertEquals(Connection.Status.CONNECTED, conn.getStatus());
+            assertTrue(countMismatches(listener, mismatch) >= mismatches + 2,
+                () -> new ArrayList<>(listener.getExceptions()).toString());
+            conn.close();
+        }
+    }
+
+    // once the client reported the given number of attempts that failed with the mismatch, the proxy passes the
+    // server's INFO through unchanged again
+    private static Thread stopClaimingTlsAfter(ProxyConnection conn, ListenerForTesting listener, String mismatch,
+                                               long mismatches) {
+        Thread t = new Thread(() -> {
+            awaitMismatches(listener, mismatch, mismatches, 10_000);
+            conn.serverType = SERVER_UNCHANGED;
+        });
+        t.start();
+        return t;
     }
 
     // A connection that remembers what it knew at the moment it reported connected.
@@ -847,7 +965,7 @@ public class TLSConnectTests extends TestBase {
     private static final int SERVER_CLAIMS_TLS_REQUIRED = 4; // tls_required added to the INFO of a plain server
     private static final int SERVER_CLAIMS_LAME_DUCK = 5;    // ldm added to the first INFO only
     static class ProxyConnection extends NatsConnection {
-        int serverType;
+        volatile int serverType; // a test may change it while the connection runs
         int infosHandled;
 
         public ProxyConnection(String servers, boolean tlsFirst, ErrorListener listener, int serverType) throws Exception {

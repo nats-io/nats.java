@@ -1203,7 +1203,7 @@ The client assumes TLS is requested if there is an SSLContext instance in the op
 1. The user directly supplied one, or supplied the keystore and truststore it is built from
 2. A default one was created because `secure()`, `tlsFirst()` or `tlsServerName()` was called, or because a supplied server url has a secure protocol such as `tls`, `wss` or `opentls`
 
-If there is a mismatch, an IOException will be thrown while connecting and the next server is tried, since a single server can be misconfigured. The options decide for every server of a connection, so when every server of one round over the server list fails with the mismatch, retrying cannot help: the connection is closed without reconnecting, and the initial connect throws.
+If there is a mismatch, the connection attempt fails, the failure is reported to the error listener, and the next server is tried. A mismatch is a failed attempt like any other: it counts toward `maxReconnects`, and the usual reconnect rules decide when the client stops trying. Without reconnect-on-connect, the initial connect throws "Unable to connect to NATS servers" after one pass over the servers, with the last attempt's failure, such as the mismatch, as its cause. With reconnect-on-connect, and on a reconnect, the client keeps trying, with the wait between rounds, until every server has reached `maxReconnects`, and then closes the connection; with `maxReconnects(-1)` it keeps trying.
 
 | server config | client options    | result                                       |
 |---------------|-------------------|----------------------------------------------|
