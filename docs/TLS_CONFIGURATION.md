@@ -13,7 +13,7 @@ The context is accepted or created once, when `Options.Builder.build()` runs, in
 3. `keystore` or `truststore` was set, by builder or property: the client builds a context from those JKS files with the `tls.algorithm` property, `SunX509` by default.
 4. `opentls()` was called, the `io.nats.client.opentls` property is true, or any bootstrap server has the `opentls://` scheme: the trust-all context described in section 3.
 5. `secure()` or `tlsFirst()` was called, the `io.nats.client.secure` property is true, or any bootstrap server has the `tls://` or `wss://` scheme: `SSLContext.getDefault()`, described in section 2.
-6. Otherwise no context, and the connection is plain TCP. A server that requires TLS then fails the attempt with "SSL required by server."; section 8 says when that closes the connection.
+6. Otherwise no context, and the connection is plain TCP. A server that requires TLS then fails the attempt with "SSL required by server."; section 8 says what follows.
 
 Rules 4 and 5 look at the bootstrap servers only when neither `opentls` nor `secure` was set explicitly. Asking for both is an error, section 5.
 
@@ -97,7 +97,7 @@ The README's TLS Certs section shows how the test keystore and truststore are pr
 
 ## 8. What the server and client expect of each other
 
-Whether the client attempts the TLS upgrade is decided by whether it has a context; whether the server requires or offers TLS comes from its INFO. The README's "TLS client versus server checks" table lists the six combinations and the two that fail with an `IOException`. Either mismatch fails the attempt and the next server is tried, since a single server can be misconfigured. When every server of one full round over the server list fails with the mismatch, retrying cannot help, because the same options are used for every server, and the connection is closed: the initial connect throws, also with reconnect-on-connect, and a reconnect ends with the connection closed. A server that cannot be reached is not a mismatch, so a round that contains one is not conclusive and the normal reconnect rules apply. The scheme of a url that a custom `ServerPool` hands out does not change which servers the client uses TLS with; only the options decide.
+Whether the client attempts the TLS upgrade is decided by whether it has a context; whether the server requires or offers TLS comes from its INFO. The README's "TLS client versus server checks" table lists the six combinations and the two that fail with an `IOException`. Either mismatch fails the attempt like any other failure: it is reported to the error listener, it counts toward `maxReconnects`, and the next server is tried. The usual reconnect rules decide when the client stops: without reconnect-on-connect the initial connect throws after one pass over the servers, with the mismatch as the cause when it was the last attempt's failure; with reconnect-on-connect, and on a reconnect, the client keeps trying, with the wait between rounds, until every server has reached `maxReconnects`, or forever with `maxReconnects(-1)`. The scheme of a url that a custom `ServerPool` hands out does not change which servers the client uses TLS with; only the options decide.
 
 ## 9. Discovered servers and TLS after INFO
 

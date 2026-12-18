@@ -458,11 +458,10 @@ public class ConnectTests {
     }
 
     @Test
-    public void testLookupFailureIsAFailedAttemptNotATlsMismatch() throws Exception {
+    public void testLookupFailureIsAFailedAttempt() throws Exception {
         // a server whose name lookup does not finish within the connection timeout is a failed attempt of that server:
-        // reported through exceptionOccurred, the cause of the connect's failure, counted toward the server's limit,
-        // and never a TLS mismatch. Before, next to a server that failed with the mismatch, the lookup failure left
-        // the mismatch standing as every server's, and the connection closed without retrying
+        // reported through exceptionOccurred, the cause of the connect's failure and counted toward the server's limit,
+        // next to a server whose attempts fail with a TLS mismatch
         SSLContext context = SslTestingHelper.createTestSSLContext();
         String hangingHost = "nats.lookup.test";
         try (NatsTestServer plain = new NatsTestServer()) { // offers no TLS: a mismatch for a client that requires it
@@ -482,14 +481,13 @@ public class ConnectTests {
                 .build();
             IOException e = assertThrows(IOException.class, () -> Nats.connect(options));
             assertTrue(e.getMessage().startsWith("Unable to connect to NATS servers"), e.getMessage());
-            assertFalse(e.getMessage().contains("TLS mismatch"), e.getMessage());
             assertNotNull(e.getCause(), "the lookup's failure is the cause");
             assertTrue(String.valueOf(e.getCause().getMessage()).contains("name lookup of " + hangingHost + " did not finish"), String.valueOf(e.getCause()));
             assertEquals(1, pool.failed.get(hangingHost), "the pool is told of the failed attempt: " + pool.failed);
             assertTrue(listener._eventually(2000, listener::getExceptions, x -> String.valueOf(x.getMessage()).contains("name lookup of " + hangingHost)), listener.getExceptions().toString());
 
             // the reconnect loop: the rounds go on until both servers reach their limit, each round failing the lookup
-            // once more. Before, the first round ended on the mismatch as every server's and the connection closed
+            // once more
             pool = new HangingLookupPool(hangingHost);
             listener = new ListenerForTesting();
             Options reconnecting = new Options.Builder()
