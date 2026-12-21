@@ -518,19 +518,10 @@ public class ServerPoolTlsTests extends TestBase {
     }
 
     @Test
-    public void testAServerThePoolDropsDuringTheWaitIsNotDialed() throws Exception {
-        _testPoolChangesDuringTheWait(false);
-    }
-
-    @Test
     public void testAServerThePoolKeepsWhenATlsUrlArrivesDuringTheWaitIsDialedWithTls() throws Exception {
-        _testPoolChangesDuringTheWait(true);
-    }
-
-    // The pool replaces or extends its servers while the connection waits before a round, with no setServers: the
-    // server it handed out before the wait is not dialed in plaintext. Dropped, it is not dialed at all; kept next to
-    // the new tls:// url, it is dialed with TLS, which the plain server fails before anything is sent
-    private static void _testPoolChangesDuringTheWait(boolean keepsTheOldServer) throws Exception {
+        // The pool adds a tls:// url while the connection waits before a round, with no setServers: the list is read
+        // after the wait, so the nats:// server handed out before the wait is dialed with TLS, which the plain server
+        // fails before anything is sent
         try (NatsTestServer plain = new NatsTestServer();
              NatsTestServer ts = new NatsTestServer(TLS_CONF, false)) {
             NatsUri plainUri = new NatsUri("nats://localhost:" + plain.getNatsPort());
@@ -545,12 +536,7 @@ public class ServerPoolTlsTests extends TestBase {
                     .reconnectDelayBehavior(Options.ReconnectDelayBehavior.BeforeAllRounds)
                     .reconnectDelayHandler(round -> {
                         if (waiting.get() && changed.compareAndSet(false, true)) {
-                            if (keepsTheOldServer) {
-                                pool.replace(tlsUri, plainUri); // the old server comes back after the tls:// one
-                            }
-                            else {
-                                pool.replace(tlsUri);
-                            }
+                            pool.replace(tlsUri, plainUri); // the old server comes back after the tls:// one
                         }
                         return Duration.ofMillis(50);
                     })
@@ -568,13 +554,8 @@ public class ServerPoolTlsTests extends TestBase {
                     roundTrip(nc);
                     assertEquals(1, RecordingDataPort.connects.size(), "one CONNECT, over TLS: " + RecordingDataPort.connects);
                     assertTrue(RecordingDataPort.connects.get(0).contains("\"tls_required\":true"), RecordingDataPort.connects.get(0));
-                    if (keepsTheOldServer) {
-                        assertEquals(Arrays.asList(plainUri.toString(), tlsUri.toString()), RecordingDataPort.dialed);
-                        assertTrue(reported(listener, "SSL connection wanted by client"), listener.getExceptions().toString());
-                    }
-                    else {
-                        assertEquals(Collections.singletonList(tlsUri.toString()), RecordingDataPort.dialed);
-                    }
+                    assertEquals(Arrays.asList(plainUri.toString(), tlsUri.toString()), RecordingDataPort.dialed);
+                    assertTrue(reported(listener, "SSL connection wanted by client"), listener.getExceptions().toString());
                 }
                 finally {
                     nc.close();
@@ -865,7 +846,7 @@ public class ServerPoolTlsTests extends TestBase {
             for (NatsUri u : Arrays.asList(hostName, ipWithoutName, ipWithConfiguredName, ipWithLearnedName)) {
                 assertNull(nc.skipReason(u), u.toString());
             }
-            nc.turnTlsOnFor(hostName); // a tls:// url turns TLS on
+            nc.turnTlsOnFromPool(hostName); // a tls:// url turns TLS on
             assertTrue(nc.isTlsOn());
             assertEquals(skipped, nc.skipReason(hostName));
             assertEquals(skipped, nc.skipReason(ipWithoutName));
@@ -884,7 +865,7 @@ public class ServerPoolTlsTests extends TestBase {
         // the settings that lift the skip; tlsServerName and tlsVerifyDiscoveredByIp ask for TLS themselves
         withUnconnected(new Options.Builder().server("nats://p.test:4222").tlsVerifyHostname(false), nc -> {
             nc.recordDiscovered(entries, false);
-            nc.turnTlsOnFor(hostName);
+            nc.turnTlsOnFromPool(hostName);
             assertNull(nc.skipReason(hostName));
             assertNull(nc.skipReason(ipWithoutName));
         });

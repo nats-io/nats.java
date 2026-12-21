@@ -21,8 +21,8 @@ import java.util.List;
 
 /**
  * Allows the developer to provide the list of servers to try for connecting/reconnecting
- * <p>A {@code tls://} or {@code wss://} url that the pool hands out, or holds in {@link #getServerList()}, turns TLS
- * on for the connection, for every later attempt to any server; see
+ * <p>A {@code tls://} or {@code wss://} url that the pool hands out, or holds in {@link #getServerList()} when the
+ * connection reads it, turns TLS on for the connection, for that attempt and every later one to any server; see
  * {@link #acceptDiscoveredUrls(List, NatsUri)} for the rule.</p>
  */
 public interface ServerPool {
@@ -66,13 +66,14 @@ public interface ServerPool {
      * the origin's user info on it for that purpose, see {@link NatsUri#withInheritedUserInfo(String)}.
      * The default implementation ignores the origin and calls {@link #acceptDiscoveredUrls(List)}.
      * <p>TLS follows the urls the pool hands out. When the pool hands out a {@code tls://} or {@code wss://} url, or
-     * holds one in {@link #getServerList()}, and the connection does not use TLS yet, the connection starts using TLS,
-     * with {@code SSLContext.getDefault()} and certificate verification on when its options have no SSL context, for
-     * that attempt and every later one, to any server, {@code nats://} included. Nothing turns it off, and the options
-     * are not changed. So a pool that mixes {@code nats://} and {@code tls://} urls uses TLS for every server; servers
-     * that need different TLS belong to separate connections. Once the connection uses TLS, a {@code ws://} url is
-     * rejected, see {@link #serverRejected(NatsUri)}. An {@code opentls://} url never creates the trust-all context:
-     * without a context on the connection it is rejected, with one it is dialed with that context.</p>
+     * holds one in {@link #getServerList()} when the connection reads it, and the connection does not use TLS yet, the
+     * connection starts using TLS, with {@code SSLContext.getDefault()} and certificate verification on when its
+     * options have no SSL context, for that attempt and every later one, to any server, {@code nats://} included.
+     * Nothing turns it off, and the options are not changed. So a pool that mixes {@code nats://} and {@code tls://}
+     * urls uses TLS for every server; servers that need different TLS belong to separate connections. Once the
+     * connection uses TLS, a {@code ws://} url is rejected, see {@link #serverRejected(NatsUri)}. An
+     * {@code opentls://} url never creates the trust-all context: without a context on the connection it is rejected,
+     * with one it is dialed with that context.</p>
      * <p>The entries passed here from an INFO that arrived without TLS are remembered for the pool instance, shared by
      * every connection that uses it, since a pool set in the options serves every connection made from them. Once a
      * connection uses TLS, it does not dial such a server, whatever url the pool built for it, when the name its
@@ -164,14 +165,11 @@ public interface ServerPool {
     default void serverRejected(@NonNull NatsUri nuri) {}
 
     /**
-     * Get the list of servers known to the pool. Purely informational, except that, while the connection does not use
-     * TLS, it reads the list when it starts to connect, each time the pool hands out a server and before a reconnect
-     * dials one: a {@code tls://} or {@code wss://} url in it turns TLS on for the connection, see
-     * {@link #acceptDiscoveredUrls(List, NatsUri)}, and a server the list held when the pool handed it out, but no
-     * longer holds when a reconnect is about to dial it, after any wait, is not dialed. The list never turns TLS off.
-     * Once the connection uses TLS, from the options or from a url, the list is not read. A list that cannot be read
-     * never turns TLS on, and after the wait it does not stop the dial: whether the server is still listed cannot be
-     * told.
+     * Get the list of servers known to the pool. While the connection does not use TLS, it reads the list at the last
+     * check before a server is dialed, in a reconnect after any wait: a {@code tls://} or {@code wss://} url in it
+     * turns TLS on for the connection for good, for that attempt and every later one, see
+     * {@link #acceptDiscoveredUrls(List, NatsUri)}. Once the connection uses TLS, from the options or from a url, the
+     * list is not read. A list that is null or cannot be read, and a null entry in it, turn nothing on.
      * @return the list of servers
      */
     @NonNull

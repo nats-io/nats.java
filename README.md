@@ -226,7 +226,7 @@ What you may notice:
 5. `getOptions().isTLSRequired()` and `getConnectedUrl()` do not show TLS that a pool url turned on: the options are not changed, since they can be shared between connections.
 6. A custom `DataPort` that does not extend `SocketDataPort` cannot be given the default context, so once a pool url turns TLS on its attempts fail; set an SSLContext in the options.
 
-A pool that hands out and lists only `nats://` and `ws://` urls keeps the connection without TLS, but two things change for it: the connection reads its `getServerList()` while TLS is off, each time it hands out a server, and a server it listed when it handed it out but stopped listing during the wait before a reconnect round is not dialed. A connection whose options have an SSLContext does not read the list. The full rule is in [TLS configuration](docs/TLS_CONFIGURATION.md), section 1.
+A pool that hands out and lists only `nats://` and `ws://` urls keeps the connection without TLS, but one thing changes for it: while TLS is off, the connection reads its `getServerList()` at the last check before a server is dialed, in a reconnect after any wait. A connection whose options have an SSLContext does not read the list. The full rule is in [TLS configuration](docs/TLS_CONFIGURATION.md), section 1.
 
 ### Version 2.27.0 Hostname Verification On By Default
 

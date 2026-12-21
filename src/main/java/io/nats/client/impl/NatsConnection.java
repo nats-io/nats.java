@@ -83,14 +83,15 @@ class NatsConnection implements Connection {
 
     // TLS for this connection, which the options cannot hold, since options can be shared between connections. It
     // starts from the context of the options and only ever goes from no TLS to TLS: a tls:// or wss:// url the server
-    // pool hands out, or holds in its list, turns it on with SSLContext.getDefault(), see turnTlsOnFor. Both fields are
-    // written under serverLock, tlsRequired first, and read without it, the context first, see isTlsOn and
+    // pool hands out, or holds in its list, turns it on with SSLContext.getDefault(), see turnTlsOnFromPool. Both
+    // fields are written under serverLock, tlsRequired first, and read without it, the context first, see isTlsOn and
     // tlsContextForAttempt. TLS required with no context is a connection whose default context could not be had: its
     // attempts fail, and none goes out without TLS
     private volatile boolean tlsRequired;
     private volatile SSLContext tlsContext;
-    // held while a server is taken from the pool, TLS is turned on for it and the checks made before it is dialed read
-    // the pool and the TLS state, so that the three happen together. Never held during a lookup, a dial or a wait
+    // held while a server is taken from the pool, while TLS is turned on from the pool and while the checks made before
+    // a server is dialed read the pool and the TLS state, so that what is done together reads one state. Never held
+    // during a lookup, a dial or a wait
     private final ReentrantLock serverLock;
     // the SSL context of the attempt in progress, or of the attempt that made the connection in use: null when it
     // does not use TLS. Set in tryToConnect once the reader and writer of the connection before have stopped, so it
@@ -407,27 +408,19 @@ class NatsConnection implements Connection {
         Map<NatsUri, Long> notDialed = new HashMap<>();
         long usableCount = 0;
 
-        // a tls:// or wss:// url the pool lists turns TLS on before the first attempt
-        serverLock.lock();
-        try {
-            turnTlsOnFor(null);
-        }
-        finally {
-            serverLock.unlock();
-        }
-
         while (keepGoing) {
             NatsUri cur;
             String rejection;
             String skip;
-            // the server is peeked at, TLS is turned on for it, and it is checked and taken, together
+            // the server is peeked at, TLS is turned on from the pool, and the server is checked and taken, together.
+            // This is the last check before the dial, so the pool is read for TLS here
             serverLock.lock();
             try {
                 cur = serverPool.peekNextServer();
                 if (cur == null) {
                     break;
                 }
-                turnTlsOnFor(cur);
+                turnTlsOnFromPool(cur);
                 rejection = rejectionReason(cur);
                 skip = rejection == null ? skipReason(cur) : null;
                 if (rejection != null || skip != null || !pass.contains(cur)) {
@@ -697,17 +690,16 @@ class NatsConnection implements Connection {
         long usableCount = 0;
         while (true) {
             NatsUri cur;
-            Boolean listed; // null when it cannot be told
             String rejection;
             String skip;
-            // the server is taken, TLS is turned on for it, and it is checked, together
+            // the server is taken and checked together, against the TLS in effect now, so that a server that is not
+            // dialed does not join the round or start a wait. The pool is read for TLS after any wait, below
             serverLock.lock();
             try {
                 cur = serverPool.nextServer();
                 if (cur == null) {
                     return;
                 }
-                listed = turnTlsOnFor(cur);
                 rejection = rejectionReason(cur);
                 skip = rejection == null ? skipReason(cur) : null;
             }
@@ -734,22 +726,20 @@ class NatsConnection implements Connection {
             }
             round.add(cur);
 
-            // The pool and the TLS state are read again when the server is dialed, after any wait: a tls:// or wss://
-            // url the pool lists now turns TLS on, the checks are made against the TLS now in use, and a server the
-            // pool listed when it handed it out but no longer lists is not dialed. When either read cannot tell, the
-            // server is dialed
-            boolean gone;
+            // The last check before the dial, after any wait: the pool is read for TLS here, and the checks are made
+            // again against the TLS now in use. A server the checks before the wait let through has
+            // joined the round already, even when this read turns TLS on and makes it rejected or skipped; a change to
+            // the pool's list after this read is seen at the next attempt
             serverLock.lock();
             try {
-                Boolean listedNow = turnTlsOnFor(cur);
-                gone = Boolean.TRUE.equals(listed) && Boolean.FALSE.equals(listedNow);
-                rejection = gone ? null : rejectionReason(cur);
-                skip = gone || rejection != null ? null : skipReason(cur);
+                turnTlsOnFromPool(cur);
+                rejection = rejectionReason(cur);
+                skip = rejection == null ? skipReason(cur) : null;
             }
             finally {
                 serverLock.unlock();
             }
-            if (gone || rejection != null || skip != null) {
+            if (rejection != null || skip != null) {
                 if (!notDialed(cur, rejection, skip, notDialed, usableCount)) {
                     return;
                 }
@@ -859,10 +849,10 @@ class NatsConnection implements Connection {
     // server is a plain websocket that is never upgraded to TLS, so once the connection uses TLS it would be reached
     // without it. An opentls:// url does not create the trust-all context, since a url that arrives at runtime must
     // not turn certificate verification off: without a context it cannot be dialed, and with one it is dialed with
-    // it. Both connect loops ask this when the pool hands a server out, before anything is sent to it, and again
-    // before it is dialed. The bootstrap list cannot hold such a server, since the options are built with a context
-    // or without a ws:// server, and a connect_urls entry never brings a scheme of its own (handleInfo), so one comes
-    // from a custom ServerPool.
+    // it. Both connect loops ask this when the pool hands a server out, before anything is sent to it, and a reconnect
+    // asks again after any wait, before it is dialed. The bootstrap list cannot hold such a server, since the options
+    // are built with a context or without a ws:// server, and a connect_urls entry never brings a scheme of its own
+    // (handleInfo), so one comes from a custom ServerPool.
     protected String rejectionReason(NatsUri nuri) {
         String scheme = nuri.getScheme();
         if (WEBSOCKET_PROTOCOL.equals(scheme) && isTlsOn()) {
@@ -920,9 +910,9 @@ class NatsConnection implements Connection {
         return !configuredHosts.contains(host) && learnedWithoutTls.hasHost(host);
     }
 
-    // A server the pool handed out that is not dialed: rejected, skipped (one reason or the other), or no longer
-    // listed after a wait (neither). It is reported the first time in this connect or reconnect. Returns false when
-    // the pool supplies it again with nothing usable handed out since: the pool has nothing else to offer
+    // A server the pool handed out that is not dialed: rejected or skipped, one reason or the other. It is reported the
+    // first time in this connect or reconnect. Returns false when the pool supplies it again with nothing usable
+    // handed out since: the pool has nothing else to offer
     private boolean notDialed(NatsUri nuri, @Nullable String rejection, @Nullable String skip,
                               Map<NatsUri, Long> notDialed, long usableCount) {
         Long usableAtLast = notDialed.put(nuri, usableCount);
@@ -944,40 +934,32 @@ class NatsConnection implements Connection {
         return tlsContext != null || tlsRequired;
     }
 
-    // Turns TLS on when the url of the server the pool hands out is tls:// or wss://, or when the pool lists such a
-    // url, and tells whether the pool lists the server: null when that cannot be told. The server is null at the start
-    // of a connect. The list is read only while TLS is off, and only to turn TLS on, never off: getServerList is
-    // informational, so a list that differs from what the pool hands out can only turn TLS on. Once TLS is on, by the
-    // options or by a url, the list is not read at all, so a connection whose options have a context never calls it.
-    // TLS turns on before the server's name is looked up, so a lookup that stalls cannot leave the next attempt to go
-    // out without TLS. Called under serverLock
-    @Nullable
-    Boolean turnTlsOnFor(@Nullable NatsUri server) {
+    // Turns TLS on when the url of the server about to be dialed is tls:// or wss://, or when the pool's list holds
+    // such a url. Called under serverLock at the last check before the dial: in a connect when the pool hands the
+    // server out, in a reconnect after any wait. The list is read only while TLS is off, and only to
+    // turn TLS on, never off. Once TLS is on, by the options or by a url, the list is not read at all, so a connection
+    // whose options have a context never calls it. TLS turns on before the server's name is looked up, so a lookup
+    // that stalls cannot leave the next attempt to go out without TLS
+    void turnTlsOnFromPool(NatsUri cur) {
         if (isTlsOn()) {
-            return null;
+            return;
         }
-        boolean on = server != null && asksForTls(server.getScheme());
-        Boolean listed = null;
+        boolean on = asksForTls(cur.getScheme());
         // the list was only informational before it could turn TLS on, so a pool whose list fails, is null or holds
-        // null must not stop the connect or the reconnect: it lists nothing, and whether it lists the server cannot be
-        // told
+        // null must not stop the connect or the reconnect: it turns nothing on
         try {
             List<String> list = serverPool.getServerList();
             if (list != null) {
-                String url = server == null ? null : server.toString();
-                boolean found = false;
                 for (String listedUrl : list) {
                     if (listedUrl != null) {
                         int colon = listedUrl.indexOf("://");
                         on |= colon != -1 && asksForTls(listedUrl.substring(0, colon).toLowerCase());
-                        found |= listedUrl.equals(url);
                     }
                 }
-                listed = found;
             }
         }
         catch (RuntimeException e) {
-            listed = null;
+            // turns nothing on
         }
         if (on && tlsContext == null) {
             if (!tlsRequired) {
@@ -991,7 +973,6 @@ class NatsConnection implements Connection {
                 // TLS stays required: the attempt fails when the server is dialed, see tlsContextForAttempt
             }
         }
-        return listed;
     }
 
     private static boolean asksForTls(String scheme) {
