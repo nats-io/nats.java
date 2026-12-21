@@ -3471,6 +3471,11 @@ public class Options {
     /**
      *
      * is there an sslContext for these Options, otherwise false, see {@link Builder#secure() secure()} in the builder doc
+     * <p>This describes the options, not a connection made from them. A connection whose options have no SSL context
+     * still uses TLS once a {@code tls://} or {@code wss://} url that a custom {@link ServerPool} hands out or lists
+     * turns TLS on for it, with {@code SSLContext.getDefault()}; this method stays false for such a connection, and
+     * {@link #getSslContext()} stays null. The options are not changed, since they can be shared between
+     * connections.</p>
      * @return true if there is an sslContext
      */
     public boolean isTLSRequired() {
@@ -3827,7 +3832,7 @@ public class Options {
         catch (URISyntaxException e) {
             // a uri that does not parse supplies no user info
         }
-        return buildConnectOptionsString(rawUserInfo, includeAuth, nonce);
+        return buildConnectOptionsString(rawUserInfo, includeAuth, nonce, isTLSRequired());
     }
 
     /**
@@ -3842,10 +3847,28 @@ public class Options {
      * @return the options String, basically JSON
      */
     public CharBuffer buildProtocolConnectOptionsString(@NonNull NatsUri serverUri, boolean includeAuth, byte[] nonce) {
-        return buildConnectOptionsString(serverUri.getConnectUserInfo(), includeAuth, nonce);
+        return buildConnectOptionsString(serverUri.getConnectUserInfo(), includeAuth, nonce, isTLSRequired());
     }
 
-    private CharBuffer buildConnectOptionsString(@Nullable String rawUserInfo, boolean includeAuth, byte[] nonce) {
+    /**
+     * Create the options string sent with the connect message for a server, as
+     * {@link #buildProtocolConnectOptionsString(NatsUri, boolean, byte[])} does, with {@code tls_required} set by the
+     * caller instead of by these options. A connection can use TLS when its options have no SSL context: a
+     * {@code tls://} or {@code wss://} url that a custom {@link ServerPool} hands out or lists turns TLS on for that
+     * connection, so the connection says whether it requires TLS.
+     * @param serverUri the server being connected to
+     * @param includeAuth tells the options to build a connection string that includes auth information
+     * @param nonce if the client is supposed to sign the nonce for authentication
+     * @param tlsRequired whether the connection uses TLS with the server
+     * @return the options String, basically JSON
+     */
+    public CharBuffer buildProtocolConnectOptionsString(@NonNull NatsUri serverUri, boolean includeAuth, byte[] nonce,
+                                                        boolean tlsRequired) {
+        return buildConnectOptionsString(serverUri.getConnectUserInfo(), includeAuth, nonce, tlsRequired);
+    }
+
+    private CharBuffer buildConnectOptionsString(@Nullable String rawUserInfo, boolean includeAuth, byte[] nonce,
+                                                 boolean tlsRequired) {
         CharBuffer connectString = CharBuffer.allocate(this.maxControlLine);
         connectString.append("{");
 
@@ -3860,7 +3883,7 @@ public class Options {
 
         appendOption(connectString, Options.OPTION_VERBOSE, String.valueOf(this.isVerbose()), false, true);
         appendOption(connectString, Options.OPTION_PEDANTIC, String.valueOf(this.isPedantic()), false, true);
-        appendOption(connectString, Options.OPTION_TLS_REQUIRED, String.valueOf(this.isTLSRequired()), false, true);
+        appendOption(connectString, Options.OPTION_TLS_REQUIRED, String.valueOf(tlsRequired), false, true);
         appendOption(connectString, Options.OPTION_ECHO, String.valueOf(!this.isNoEcho()), false, true);
         appendOption(connectString, Options.OPTION_HEADERS, String.valueOf(!this.isNoHeaders()), false, true);
         appendOption(connectString, Options.OPTION_NORESPONDERS, String.valueOf(!this.isNoNoResponders()), false, true);
