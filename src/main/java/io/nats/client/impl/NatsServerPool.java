@@ -74,29 +74,65 @@ public class NatsServerPool implements ServerPool {
         listLock.lock();
         try {
             for (NatsUri optionNuri : options.getNatsServerUris()) {
-                // If optionNuri is not found in the list being built, add to the list
-                // If optionNuri equivalent is found in the list and is secure, just use it
-                boolean notAlreadyInList = true;
-                for (ServerPoolEntry entry : entryList) {
-                    if (optionNuri.equivalent(entry.nuri)) {
-                        if (optionNuri.isSecure()) {
-                            entryList.remove(entry);
-                        }
-                        else {
-                            notAlreadyInList = false;
-                        }
-                        break;
-                    }
-                }
-                if (notAlreadyInList) {
-                    if (defaultScheme == null && !optionNuri.getScheme().equals(NatsConstants.NATS_PROTOCOL)) {
-                        defaultScheme = optionNuri.getScheme();
-                    }
-                    entryList.add(new ServerPoolEntry(optionNuri, false));
-                }
+                addConfigured(entryList, optionNuri);
             }
 
             // prepare list for next, intentionally within lock
+            afterListChanged();
+        }
+        finally {
+            listLock.unlock();
+        }
+    }
+
+    // Adds a configured server to a list being built. If nuri is not found in the list, it is added, and its scheme
+    // becomes the default scheme when there is none yet. If an equivalent is found in the list and nuri is secure,
+    // nuri takes its place; otherwise the one in the list stays. Called under listLock
+    private void addConfigured(List<ServerPoolEntry> list, NatsUri nuri) {
+        for (ServerPoolEntry entry : list) {
+            if (nuri.equivalent(entry.nuri)) {
+                if (!nuri.isSecure()) {
+                    return;
+                }
+                list.remove(entry);
+                break;
+            }
+        }
+        if (defaultScheme == null && !nuri.getScheme().equals(NatsConstants.NATS_PROTOCOL)) {
+            defaultScheme = nuri.getScheme();
+        }
+        list.add(new ServerPoolEntry(nuri, false));
+    }
+
+    /**
+     * Replaces every server of the pool, discovered ones included, with the given ones, for the connection that
+     * created this pool, see {@code Connection.setServers}. Each is a configured server, as if it had been in the
+     * options: a later INFO does not prune it. A server given under exactly the url of a server in the list, as
+     * {@link NatsUri#equals(Object)} compares them, keeps its count of failed attempts; its entry is built from the
+     * given url, so it keeps no name or user info it inherited. Any other server starts at zero. The counts kept for
+     * servers that left the list and the record of rejected servers are forgotten. The list is then prepared as at
+     * {@link #initialize(Options)}: shuffled unless the options say not to, with the last connected server last.
+     * @param servers the servers, at least one
+     */
+    void replaceServers(@NonNull List<@NonNull NatsUri> servers) {
+        listLock.lock();
+        try {
+            defaultScheme = null;
+            List<ServerPoolEntry> newEntryList = new ArrayList<>();
+            for (NatsUri nuri : servers) {
+                addConfigured(newEntryList, nuri);
+            }
+            for (ServerPoolEntry entry : newEntryList) {
+                for (ServerPoolEntry old : entryList) {
+                    if (old.nuri.equals(entry.nuri)) {
+                        entry.failedAttempts = old.failedAttempts;
+                        break;
+                    }
+                }
+            }
+            keptCounts.clear();
+            rejected.clear();
+            entryList = newEntryList;
             afterListChanged();
         }
         finally {

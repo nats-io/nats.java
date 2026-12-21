@@ -541,6 +541,50 @@ public interface Connection extends AutoCloseable {
     Collection<String> getServers();
 
     /**
+     * Replaces the servers this connection connects and reconnects to, for example with servers learned from service
+     * discovery. The whole list is replaced, the servers discovered from the cluster included, also when the same list
+     * is given again; later INFOs add discovered servers again, unless
+     * {@link Options.Builder#ignoreDiscoveredServers()} is set.
+     * <p>Every server given is treated as a server given in the options: an INFO that leaves it out does not remove
+     * it, and under TLS its certificate is verified against the host of its own url. A server the new list names by
+     * the url it has in the list, the scheme and host compared in any case, keeps its count of failed attempts toward
+     * {@link Options.Builder#maxReconnects(int)}; any other server starts at zero, so a server dropped or rejected
+     * before is attempted again. The list is shuffled unless {@link Options.Builder#noRandomize()} is set, with the
+     * server last connected to last.</p>
+     * <p>The call does not reconnect: the connection stays on its server, even one the new list leaves out, and the
+     * INFOs of that server can add its cluster back as discovered servers. Call {@link #forceReconnect()} to move to
+     * the new servers now. The next server is taken from the new list, also during the first connect or a reconnect.
+     * A server of the new list that the first connect has attempted already ends it, failed, even when the list holds
+     * servers not yet tried; in a reconnect, it starts the wait before the next round. An attempt already under way,
+     * or a server already taken during a wait, can still dial a server the new list leaves out, and a wait in progress
+     * is not shortened. A list replaced with new urls on every failed attempt keeps the first connect, or a round of a
+     * reconnect, going.</p>
+     * <p>A {@code tls://} or {@code wss://} url turns TLS on for the connection for good, as a url from a
+     * {@link ServerPool} does: when the options have no SSL context, with {@code SSLContext.getDefault()} and
+     * certificate verification on. Every dial made after the call uses TLS, to any server, {@code nats://} included,
+     * and no later call turns it off. An attempt that has dialed, or is about to dial, when the call is made goes on
+     * without TLS, its CONNECT included, and the connection it makes stays, as one made before the call does. Once TLS
+     * is on, a {@code ws://} url is refused and a {@code ws://} server is not dialed, since a plain websocket is never
+     * upgraded to TLS; use {@code wss://}. An {@code opentls://} url is refused when the connection has no SSL context,
+     * since a url never creates the trust-all context.</p>
+     * <p>Only the pool the client creates can be replaced. When the options set a {@link ServerPool}, change that
+     * pool, which {@code getOptions().getServerPool()} returns. Null and blank entries are skipped, and so is a url
+     * given twice. Of two urls with the same host and port, under different schemes or with different user info, one
+     * is dropped, as for the servers of the options: a secure url takes the place of one given before it, and
+     * otherwise the one given first stays. A call that throws changes nothing.</p>
+     * @param servers the server urls, one url per entry
+     * @throws IllegalStateException if the connection is closed or closing
+     * @throws IllegalArgumentException if no server is given, a url does not parse, a {@code ws://} url is given while
+     * the connection uses TLS or next to a {@code tls://} or {@code wss://} url, or an {@code opentls://} url is given
+     * while the connection has no SSL context
+     * @throws UnsupportedOperationException if the options set a {@link ServerPool}, or if this connection does not
+     * support replacing its servers
+     */
+    default void setServers(@NonNull Collection<String> servers) {
+        throw new UnsupportedOperationException(getClass().getName() + " does not support replacing its servers");
+    }
+
+    /**
      * a wrapper for useful statistics about the connection
      * @return the Statistics implementation
      */

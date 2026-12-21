@@ -20,6 +20,7 @@ import org.jspecify.annotations.Nullable;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.List;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static io.nats.client.support.NatsConstants.*;
@@ -34,6 +35,9 @@ public class NatsUri {
     private static final String ENTRY_PORT_OUT_OF_RANGE = "the port is not between 1 and 65535";
     private static final String URI_E_ALLOW_TRY_PREFIXED = "Illegal character in scheme name at index";
     private static final Pattern IPV4_RE = Pattern.compile("(([0-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-5])\\.){3}([0-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-5])");
+    // a scheme and its ://, at the start of a string: anything before the :// that holds none of : / ? # @, so that a
+    // scheme a uri would refuse still ends there, and the user name of a url without a scheme is not taken for one
+    private static final Pattern SCHEME_PREFIX = Pattern.compile("[^:/?#@]*://");
     private static final Pattern IPV6_RE = Pattern.compile("[0-9A-Fa-f.:]+(%[A-Za-z0-9_.\\-]+)?");
     private static final String COLON_SLASH_SLASH = "://";
 
@@ -190,17 +194,19 @@ public class NatsUri {
      * A server url with its credentials hidden, in place: a password is replaced by {@code ***}, and user info
      * without a password, a token, is replaced as a whole. The url is not parsed, so nothing else about the string
      * changes: the scheme keeps its case, a missing port stays missing, and a string that is not a url at all is
-     * returned as it is unless it has user info between its {@code ://} and the {@code @} of its authority.
+     * returned as it is unless it has user info before the {@code @} of its authority. The authority starts after the
+     * scheme and its {@code ://} when the string starts with them, the scheme being anything before the {@code ://}
+     * that holds none of {@code : / ? # @}, whether a uri would accept it or not, or else at the start of the string,
+     * since a server url may leave its scheme out, as in {@code user:pass@host:4222}; there, user info that is empty
+     * is left as it is. A {@code ://} further on, in a path for instance, is not taken for the end of a scheme.
      * @param url the url
      * @return the url with its credentials hidden
      */
     @NonNull
     public static String redactUrl(@NonNull String url) {
-        int start = url.indexOf(COLON_SLASH_SLASH);
-        if (start == -1) {
-            return url;
-        }
-        start += COLON_SLASH_SLASH.length();
+        Matcher scheme = SCHEME_PREFIX.matcher(url);
+        boolean noScheme = !scheme.lookingAt();
+        int start = noScheme ? 0 : scheme.end();
         // the authority ends at the first path, query or fragment delimiter; an @ in any of those is not user info
         int authorityEnd = url.length();
         for (char delimiter : new char[]{'/', '?', '#'}) {
@@ -210,6 +216,32 @@ public class NatsUri {
             }
         }
         int at = url.lastIndexOf('@', authorityEnd - 1);
+        if (at < start || (noScheme && at == start)) {
+            return url;
+        }
+        String userInfo = url.substring(start, at);
+        int colon = userInfo.indexOf(':');
+        String shown = colon == -1 ? REDACTED : userInfo.substring(0, colon + 1) + REDACTED;
+        return url.substring(0, start) + shown + url.substring(at);
+    }
+
+    /**
+     * A server url that was refused because it does not parse, with its credentials hidden, for the error that refuses
+     * it. Stricter than {@link #redactUrl(String)}, since the string is the caller's own bad input, and hiding too much
+     * of it costs less than showing a password: the user info runs from just after the scheme and its {@code ://},
+     * when the string starts with them, the scheme taken as {@link #redactUrl(String)} takes it, or else from the start
+     * of the string, to the last {@code @}, so a password that holds a {@code /}, {@code ?}, {@code #} or {@code @}
+     * is hidden as a whole. The user name, up to the first {@code :} of that span, is kept and the rest replaced by
+     * {@code ***}; a span without {@code :}, a token, is replaced as a whole. A string without {@code @} is returned as
+     * it is.
+     * @param url the url that does not parse
+     * @return the url with its credentials hidden
+     */
+    @NonNull
+    public static String redactUnparseable(@NonNull String url) {
+        Matcher scheme = SCHEME_PREFIX.matcher(url);
+        int start = scheme.lookingAt() ? scheme.end() : 0;
+        int at = url.lastIndexOf('@');
         if (at < start) {
             return url;
         }

@@ -2011,12 +2011,68 @@ public class OptionsTests {
         assertEquals("not a url", NatsUri.redactUrl("not a url"));
         assertEquals("@", NatsUri.redactUrl("@"));
         assertEquals("x://", NatsUri.redactUrl("x://"));
+        // a server url may leave its scheme out: its authority starts at the start of the string
+        assertEquals("alice:***@bad host:4222", NatsUri.redactUrl("alice:s3cret@bad host:4222"));
+        assertEquals("***@host:4222", NatsUri.redactUrl("token@host:4222"));
+        assertEquals("host:4222", NatsUri.redactUrl("host:4222"));
+        assertEquals("host:4222/p@th", NatsUri.redactUrl("host:4222/p@th"));
+        // a :// further on is not the end of a scheme: a scheme is taken only at the start of the string
+        assertEquals("alice:***@bad host:4222/x://y", NatsUri.redactUrl("alice:s3cret@bad host:4222/x://y"));
+        assertEquals("nats://u:***@h:4222/x://y", NatsUri.redactUrl("nats://u:p@h:4222/x://y"));
+        // a scheme a uri would refuse still ends at its ://: the user info after it is found
+        assertEquals("my_scheme://u:***@h:4222", NatsUri.redactUrl("my_scheme://u:secret@h:4222"));
+        assertEquals("1nats://u:***@h", NatsUri.redactUrl("1nats://u:secret@h"));
+        assertEquals("foo bar://u:***@h", NatsUri.redactUrl("foo bar://u:secret@h"));
         // a server url that does not parse is refused without its credentials in the error or its cause
         IllegalArgumentException bad = assertThrows(IllegalArgumentException.class, () -> new Options.Builder().server("nats://user:secret@bad host:4222"));
         assertFalse(bad.getMessage().contains("secret"), bad.getMessage());
         assertTrue(bad.getMessage().contains("user:***@bad host"), bad.getMessage());
         assertNotNull(bad.getCause());
         assertFalse(String.valueOf(bad.getCause().getMessage()).contains("secret"), bad.getCause().getMessage());
+        // and so is one that leaves its scheme out
+        bad = assertThrows(IllegalArgumentException.class,
+            () -> new Options.Builder().server("alice:s3cret@bad host:4222"));
+        assertFalse(bad.getMessage().contains("s3cret"), bad.getMessage());
+        assertTrue(bad.getMessage().contains("alice:***@bad host"), bad.getMessage());
+        assertNotNull(bad.getCause());
+        assertFalse(String.valueOf(bad.getCause().getMessage()).contains("s3cret"), bad.getCause().getMessage());
+    }
+
+    @Test
+    public void testNatsUriRedactUnparseable() {
+        // a url that does not parse is hidden up to its last @: a password may hold a character that ends an authority
+        String[][] cases = {
+            {"nats://user:abc/def@host:4222", "nats://user:***@host:4222"},
+            {"nats://user:pa#ss@host:4222", "nats://user:***@host:4222"},
+            {"nats://user:pa?ss@host:4222", "nats://user:***@host:4222"},
+            {"nats://user:p@ss@host:4222", "nats://user:***@host:4222"},
+            {"user:abc/def@bad host:4222", "user:***@bad host:4222"}, // no scheme: the user info starts at the start
+            {"nats://to/ken@host:4222", "nats://***@host:4222"}, // a token, hidden as a whole
+            {"alice:s3cret@bad host:4222/x://y", "alice:***@bad host:4222/x://y"},
+            {"nats://bad host:4222", "nats://bad host:4222"}, // no @: nothing to hide
+            {"foo bar://u:p@ss@h", "foo bar://u:***@h"}, // a scheme a uri would refuse
+        };
+        for (String[] c : cases) {
+            assertEquals(c[1], NatsUri.redactUnparseable(c[0]), c[0]);
+        }
+
+        // the error that refuses a server url that does not parse hides its credentials, in its message and its cause
+        String[][] refused = {
+            {"nats://user:abc/def@host:4222", "abc/def", "user:***@host:4222"},
+            {"nats://user:pa#ss@host:4222", "pa#ss", "user:***@host:4222"},
+            {"nats://user:pa?ss@host:4222", "pa?ss", "user:***@host:4222"},
+            {"nats://user:p@ss@host:4222", "p@ss", "user:***@host:4222"},
+            {"nats://to?ken@bad host:4222", "to?ken", "nats://***@bad host:4222"},
+        };
+        for (String[] c : refused) {
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> new Options.Builder().servers(new String[]{c[0]}), c[0]);
+            assertFalse(e.getMessage().contains(c[1]), e.getMessage());
+            assertTrue(e.getMessage().contains(c[2]), e.getMessage());
+            assertNotNull(e.getCause(), c[0]);
+            assertFalse(String.valueOf(e.getCause().getMessage()).contains(c[1]), e.getCause().getMessage());
+            assertTrue(String.valueOf(e.getCause().getMessage()).contains(c[2]), e.getCause().getMessage());
+        }
     }
 
     @Test

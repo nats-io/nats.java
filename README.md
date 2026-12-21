@@ -581,6 +581,23 @@ Options o = new Options.Builder().servers(serverUrls).build();
 ```
 Reconnection behavior is controlled via a few options. See the Javadoc for the Options.Builder class for specifics on reconnection limits, delays, and buffers.
 
+To replace the servers of a live connection, for example with servers learned from service discovery, call `setServers()` on the connection.
+The new list replaces every server, the discovered ones included, also when it is the same list again, and is used from the next connection attempt.
+The call does not reconnect: the connection stays on its current server, even one the new list leaves out, and that server's INFOs can add its cluster back as discovered servers. Call `forceReconnect()` to move to the new servers at once.
+
+```Java
+nc.setServers(Arrays.asList("nats://serverThree:4222", "nats://serverFour:4222"));
+nc.forceReconnect(); // optional: move to the new servers now
+```
+
+* Each server given counts as a server given in the options: an INFO from the cluster does not remove it. Later INFOs add discovered servers again, unless `ignoreDiscoveredServers()` is set.
+* A server given under the url it already has keeps its count of failed attempts toward `maxReconnects`; any other server starts at zero.
+* The list is shuffled unless `noRandomize()` is set, with the server last connected to last.
+* An attempt already under way, or a server already taken during a wait, can still dial a server the new list leaves out, and a wait in progress is not shortened.
+* A list replaced with new urls on every failed attempt keeps the first connect, or a round of a reconnect, going.
+* A `tls://` or `wss://` url turns TLS on for the connection for good, with `SSLContext.getDefault()` when the options have no SSLContext. Every dial made after the call uses TLS; once TLS is on, a `ws://` url is refused and a `ws://` server is not dialed; use `wss://`. An attempt that has dialed, or is about to dial, when the call is made goes on without TLS, its CONNECT included, and the connection it makes stays, as one made before the call does.
+* A call that throws changes nothing. `setServers()` replaces the servers of the pool the client creates: when the options set a `ServerPool`, it throws `UnsupportedOperationException`, and the application changes its own pool, which `getOptions().getServerPool()` returns.
+
 ## Connection Options
 
 Connection options are configured using the `Options` class. There is a Builder that uses a fluent interface.
