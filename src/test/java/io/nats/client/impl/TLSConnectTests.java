@@ -581,7 +581,7 @@ public class TLSConnectTests extends TestBase {
             conn.serverType = SERVER_CLAIMS_TLS_REQUIRED;
             listener.prepForStatusChange(Events.CLOSED);
             long start = System.nanoTime();
-            conn.forceReconnect();
+            assertThrows(IOException.class, conn::forceReconnect); // the reconnect ended with the connection closed
             assertTrue(listener.waitForStatusChange(5, TimeUnit.SECONDS));
             long elapsedMillis = (System.nanoTime() - start) / 1_000_000;
             assertEquals(Connection.Status.CLOSED, conn.getStatus());
@@ -1199,7 +1199,9 @@ public class TLSConnectTests extends TestBase {
                     assertTrue(cl.latch.await(2, TimeUnit.SECONDS));
                     sleep(CLIENT_CERT_VALIDITY_MILLIS); // sleep enough time for the cert to expire
                     validateExpiry(expiring, true);
-                    nc.forceReconnect();
+                    // the reconnect ended with the connection closed
+                    assertThrows(IOException.class, nc::forceReconnect);
+                    assertEquals(Connection.Status.CLOSED, nc.getStatus());
                     assertTrue(el.latch.await(2, TimeUnit.SECONDS));
                 }
             }

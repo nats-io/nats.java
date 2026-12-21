@@ -16,7 +16,11 @@ package io.nats.client;
 import java.time.Duration;
 
 /**
- * The PublishOptions class specifies the options for publishing with JetStream enabled servers.
+ * The options of {@link Connection#forceReconnect(ForceReconnectOptions)} and
+ * {@link Connection#forceReconnectAsync(ForceReconnectOptions)}: whether the reconnect flushes before it closes the
+ * socket, and whether it forces the close. The flush and the close are part of the reconnect, which runs on the
+ * connection's executor: {@code forceReconnect} waits for them, {@code forceReconnectAsync} does not. A call made while
+ * the connection connects or reconnects starts no other reconnect, so its options are not used.
  * Options are created using a {@link ForceReconnectOptions.Builder Builder}.
  */
 public class ForceReconnectOptions {
@@ -93,9 +97,9 @@ public class ForceReconnectOptions {
         }
 
         /**
-         * if supplied and at least 1 millisecond, the forceReconnect will try to
+         * if supplied and at least 1 millisecond, the reconnect will try to
          * flush before closing for the specified wait time. Flush happens before close
-         * so not affected by forceClose option
+         * so not affected by forceClose option. The flush runs as part of the reconnect, on the connection's executor.
          * @param flushWait the flush wait duraton
          * @return the builder
          */
@@ -105,9 +109,9 @@ public class ForceReconnectOptions {
         }
 
         /**
-         * if supplied and at least 1 millisecond, the forceReconnect will try to
+         * if supplied and at least 1 millisecond, the reconnect will try to
          * flush before closing for the specified wait time. Flush happens before close
-         * so not affected by forceClose option
+         * so not affected by forceClose option. The flush runs as part of the reconnect, on the connection's executor.
          * @param flushWaitMillis the flush wait millis
          * @return the builder
          */

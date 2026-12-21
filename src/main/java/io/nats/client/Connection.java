@@ -552,13 +552,14 @@ public interface Connection extends AutoCloseable {
      * before is attempted again. The list is shuffled unless {@link Options.Builder#noRandomize()} is set, with the
      * server last connected to last.</p>
      * <p>The call does not reconnect: the connection stays on its server, even one the new list leaves out, and the
-     * INFOs of that server can add its cluster back as discovered servers. Call {@link #forceReconnect()} to move to
-     * the new servers now. The next server is taken from the new list, also during the first connect or a reconnect.
+     * INFOs of that server can add its cluster back as discovered servers. Call {@link #forceReconnect()}, which waits
+     * until the client has reconnected, or {@link #forceReconnectAsync()}, which does not, to move to the new servers
+     * now. The next server is taken from the new list, also during the first connect or a reconnect.
      * A server of the new list that the first connect has attempted already ends it, failed, even when the list holds
      * servers not yet tried; in a reconnect, it starts the wait before the next round. An attempt already under way,
      * or a server already taken during a wait, can still dial a server the new list leaves out, and a wait in progress
-     * is not shortened. A list replaced with new urls on every failed attempt keeps the first connect, or a round of a
-     * reconnect, going.</p>
+     * is not shortened by this call; a {@code forceReconnect} call cuts it short. A list replaced with new urls on
+     * every failed attempt keeps the first connect, or a round of a reconnect, going.</p>
      * <p>A {@code tls://} or {@code wss://} url turns TLS on for the connection for good, as a url from a
      * {@link ServerPool} does: when the options have no SSL context, with {@code SSLContext.getDefault()} and
      * certificate verification on. Every dial made after the call uses TLS, to any server, {@code nats://} included,
@@ -675,8 +676,13 @@ public interface Connection extends AutoCloseable {
      * Forces reconnect behavior. Stops the current connection including the reading and writing,
      * copies already queued outgoing messages, and then begins the reconnect logic.
      * Does not flush. Does not force close the connection. See {@link ForceReconnectOptions}.
-     * @throws IOException the forceReconnect fails
-     * @throws InterruptedException the connection is not connected
+     * <p>The reconnect runs on the connection's executor, and this call waits for it, as
+     * {@link #forceReconnect(ForceReconnectOptions)} describes. A call from a {@link ConnectionListener} or an
+     * {@link ErrorListener} blocks the thread that delivers the connection's events until the reconnect ends, so
+     * listeners should use {@link #forceReconnectAsync()}.</p>
+     * @throws IOException if the reconnect ends without a connection, as when the attempts run out and the connection
+     * closes, or if the connection is closed already
+     * @throws InterruptedException if the calling thread is interrupted while it waits; the reconnect goes on
      */
     void forceReconnect() throws IOException, InterruptedException;
 
@@ -685,11 +691,74 @@ public interface Connection extends AutoCloseable {
      * copies already queued outgoing messages, and then begins the reconnect logic.
      * If options are not provided, the default options are used meaning Does not flush and Does not force close the connection.
      * See {@link ForceReconnectOptions}.
+     * <p>The reconnect runs on the connection's executor, and this call waits for it. It returns once the client has
+     * reconnected and sent its subscriptions again. It throws an {@link IOException} if the reconnect ends without a
+     * connection, as when every server has had the attempts {@link Options.Builder#maxReconnects(int)} allows and the
+     * connection closes, or when {@link #close()} is called during the reconnect. With {@code maxReconnects(-1)} and no
+     * server reachable, it waits until a server is reachable or the connection is closed, which can be forever; use
+     * {@link #forceReconnectAsync(ForceReconnectOptions)} to go on without waiting.</p>
+     * <p>An interrupt stops the wait and not the reconnect, which goes on until it reconnects or the connection
+     * closes.</p>
+     * <p>A call made while the connection connects or reconnects starts no other reconnect, and its options are not
+     * used: it waits on the one under way, and cuts short that one's wait before its next round of attempts. A call
+     * made on the thread that runs the reconnect, as from a {@link ServerPool} or a {@link ReconnectDelayHandler},
+     * returns at once. A call from a {@link ConnectionListener} or an {@link ErrorListener} blocks the thread that
+     * delivers the connection's events until the reconnect ends, so listeners should use
+     * {@link #forceReconnectAsync(ForceReconnectOptions)}.</p>
      * @param options options for how the forceReconnect works.
-     * @throws IOException the forceReconnect fails
-     * @throws InterruptedException the connection is not connected
+     * @throws IOException if the reconnect ends without a connection, as when the attempts run out and the connection
+     * closes, or if the connection is closed already
+     * @throws InterruptedException if the calling thread is interrupted while it waits; the reconnect goes on
      */
     void forceReconnect(@Nullable ForceReconnectOptions options) throws IOException, InterruptedException;
+
+    /**
+     * Forces reconnect behavior as {@link #forceReconnect()} does, without waiting for the reconnect.
+     * See {@link #forceReconnectAsync(ForceReconnectOptions)}.
+     * @return a future that completes once the client has reconnected, or completes exceptionally with an
+     * {@link IOException} if the reconnect ends without a connection
+     */
+    @NonNull
+    default CompletableFuture<Void> forceReconnectAsync() {
+        return forceReconnectAsync(null);
+    }
+
+    /**
+     * Forces reconnect behavior as {@link #forceReconnect(ForceReconnectOptions)} does, and returns at once. The
+     * reconnect runs on the connection's executor.
+     * <p>The future completes once the client has reconnected and sent its subscriptions again. It completes
+     * exceptionally with an {@link IOException} if the reconnect ends without a connection, as when the attempts run
+     * out and the connection closes, or when {@link #close()} is called during the reconnect. On a closed connection it
+     * is failed already. With {@code maxReconnects(-1)} and no server reachable, it completes once a server is
+     * reachable, or exceptionally once the connection is closed.</p>
+     * <p>A call made while the connection connects or reconnects starts no other reconnect, and its options are not
+     * used: its future completes with the one under way, whose wait before its next round of attempts it cuts short.
+     * Each call gets a future of its own. Cancelling it, or completing it, does not stop the reconnect;
+     * {@link #close()} does. Actions chained to the future without an executor of their own can run on a thread of the
+     * connection, so they must not block.</p>
+     * <p>The default implementation, for connections other than the client's own, calls
+     * {@link #forceReconnect(ForceReconnectOptions)} on the calling thread, and returns once that call returns, with a
+     * future completed with its outcome.</p>
+     * @param options options for how the forceReconnect works, or null for the default options.
+     * @return a future that completes once the client has reconnected, or completes exceptionally with an
+     * {@link IOException} if the reconnect ends without a connection
+     */
+    @NonNull
+    default CompletableFuture<Void> forceReconnectAsync(@Nullable ForceReconnectOptions options) {
+        CompletableFuture<Void> future = new CompletableFuture<>();
+        try {
+            forceReconnect(options);
+            future.complete(null);
+        }
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            future.completeExceptionally(e);
+        }
+        catch (Exception e) {
+            future.completeExceptionally(e);
+        }
+        return future;
+    }
 
     /**
      * Calculates the round trip time between this client and the server.
