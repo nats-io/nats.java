@@ -1,4 +1,4 @@
-// Copyright 2020-2023 The NATS Authors
+// Copyright 2020-2026 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at:
@@ -31,7 +31,17 @@ class NatsIterableConsumer extends NatsMessageConsumer implements IterableConsum
     @Override
     public Message nextMessage(Duration timeout) throws InterruptedException, JetStreamStatusCheckedException {
         try {
-            Message msg = sub.nextMessage(timeout);
+            NatsJetStreamPullSubscription s = sub;
+            Message msg;
+            if (isDraining() && timeout != null && timeout.toNanos() <= 0) {
+                // No wait without limit during a drain. Once the drain's flush is done, its queue hands over what it
+                // holds without waiting, so the read of a wait without limit would spin; this read returns null then,
+                // and before then it waits until a message arrives or the flush is done.
+                msg = s._nextUnmanaged(Long.MAX_VALUE, null);
+            }
+            else {
+                msg = s.nextMessage(timeout);
+            }
             if (msg != null) {
                 updateProcessed(msg);
             }

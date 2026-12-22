@@ -18,6 +18,7 @@ import io.nats.client.api.ConsumerConfiguration;
 import io.nats.examples.jetstream.ResilientPublisher;
 
 import java.io.IOException;
+import java.time.Duration;
 
 import static io.nats.examples.jetstream.NatsJsUtils.createOrReplaceStream;
 
@@ -78,22 +79,24 @@ public class IterableConsumerExample {
                     }
                     report("Main loop stopped", System.currentTimeMillis() - start, count);
 
-                    // The consumer has at least 1 pull request active. When stop is called,
-                    // no more pull requests will be made, but messages already requested
-                    // will still come across the wire to the client.
-                    consumer.stop();
+                    // Drain is the graceful stop: no more pull requests are made, the open ones end,
+                    // and nextMessage hands over every message already received without waiting
+                    // for new ones. This thread reads them, so it does not wait on the drain's
+                    // future here; it reads until the consumer says it is terminated. close(), at
+                    // the end of the try block, is the immediate stop, which would discard them.
+                    consumer.drain(Duration.ofSeconds(10));
 
-                    System.out.println("Starting post-stop loop.");
-                    while (!consumer.isFinished()) {
+                    System.out.println("Starting post-drain loop.");
+                    while (!consumer.isTerminated()) {
                         Message msg = consumer.nextMessage(1000);
                         if (msg != null) {
                             msg.ack();
                             if (++count % REPORT_EVERY == 0) {
-                                report("Post-stop loop running", System.currentTimeMillis() - start, ++count);
+                                report("Post-drain loop running", System.currentTimeMillis() - start, count);
                             }
                         }
                     }
-                    report("Post-stop loop stopped", System.currentTimeMillis() - start, count);
+                    report("Post-drain loop stopped", System.currentTimeMillis() - start, count);
                 }
                 catch (JetStreamStatusCheckedException | InterruptedException | IOException | JetStreamApiException e) {
                     // JetStreamStatusCheckedException:

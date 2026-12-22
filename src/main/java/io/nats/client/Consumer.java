@@ -120,6 +120,12 @@ public interface Consumer {
      * The drain completes only when the message handlers have returned, so do not wait on its future in a message
      * handler of the subscription or dispatcher being drained: call drain and return. Waiting there blocks until the
      * timeout, and the future holds false; with no timeout it blocks forever.
+     * <p>
+     * For a subscription without a dispatcher, a message counts as handled once
+     * {@link Subscription#nextMessage(Duration) nextMessage} returned it, as in the other NATS clients: the drain
+     * completes once the last message received was taken. The application acknowledges a JetStream message it took
+     * afterwards, which the server counts while the connection is open and within the consumer's AckWait, so let the
+     * reading loop acknowledge its messages and end before the connection is drained or closed.
      *
      * @param timeout The time to wait for the drain to succeed, pass 0 to wait
      *                    forever. Drain involves moving messages to and from the server

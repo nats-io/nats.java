@@ -42,7 +42,7 @@ class NatsNextConsumer extends NatsMessageConsumerBase {
 
     @Override
     public void pullCompletedWithStatus(int messages, long bytes) {
-        stop();
+        stopped.set(true); // the pull is over, getMessage returns null; stop() would now close at once
     }
 
     @Override

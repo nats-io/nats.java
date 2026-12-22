@@ -18,6 +18,7 @@ import io.nats.client.api.ConsumerConfiguration;
 import io.nats.examples.jetstream.ResilientPublisher;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -81,16 +82,13 @@ public class MessageConsumerExample {
             try (MessageConsumer consumer = consumerContext.consume(handler)) {
                 latch.await();
 
-                // The consumer has at least 1 pull request active. When stop is called,
-                // no more pull requests will be made, but messages already requested
-                // will still come across the wire to the client.
-                System.out.println("Stop the consumer...");
-                consumer.stop();
-
-                // wait until the consumer is finished
-                while (!consumer.isFinished()) {
-                    Thread.sleep(10);
-                }
+                // Drain is the graceful stop: no more pull requests are made, the open ones end,
+                // and every message already received is handed to the handler before the future
+                // completes. close(), at the end of the try block, is the immediate stop, which
+                // would discard them; after a completed drain there is nothing left to discard.
+                System.out.println("Drain the consumer...");
+                boolean drained = consumer.drain(Duration.ofSeconds(10)).get();
+                System.out.println("Drained: " + drained);
             }
             catch (JetStreamApiException | IOException e) {
                 // JetStreamApiException:

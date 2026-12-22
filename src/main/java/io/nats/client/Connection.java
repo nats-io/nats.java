@@ -493,6 +493,16 @@ public interface Connection extends AutoCloseable {
      * The drain completes only when the message handlers have returned, so do not wait on its future in a message
      * handler of this connection: call drain and return. Waiting there blocks until the timeout, and the future holds
      * false; with no timeout it blocks forever.
+     * <p>
+     * A message the application reads itself, with {@link Subscription#nextMessage(Duration) nextMessage} or the
+     * {@code nextMessage} of a JetStream consumer made by {@code iterate} or {@code fetch}, counts as handled once it
+     * was returned, as in the other NATS clients, so the drain can close the connection while the application still
+     * holds a message it has not acknowledged: the acknowledgement then fails, and the server sends the message again
+     * once the consumer's AckWait has passed. The legacy {@link JetStreamSubscription#fetch(int, Duration) fetch}
+     * returns its whole batch at once, so a connection drain right after it fails the acknowledgements of the whole
+     * batch. To lose nothing, drain the JetStream consumer first ({@link MessageConsumer#drain(Duration)} or
+     * {@link Subscription#drain(Duration)}), let the reading loop acknowledge the messages it took and end, then drain
+     * the connection.
      *
      * @param timeout The time to wait for the drain to succeed, pass 0 or null to wait
      *                    forever. Drain involves moving messages to and from the server

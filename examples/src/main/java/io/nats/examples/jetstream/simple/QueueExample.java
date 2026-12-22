@@ -18,6 +18,7 @@ import io.nats.client.api.ConsumerConfiguration;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -138,7 +139,8 @@ public class QueueExample {
 
         @Override
         public void stop() throws InterruptedException {
-            messageConsumer.stop();
+            // the graceful stop: the messages already received are handled before the future completes
+            messageConsumer.drain(Duration.ofSeconds(5)).join();
         }
     }
 

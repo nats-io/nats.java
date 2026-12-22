@@ -132,8 +132,9 @@ public class NatsConsumerContext implements ConsumerContext, SimplifiedSubscript
 
     private void checkState() throws IOException {
         NatsMessageConsumerBase lastCon = lastConsumer.get();
-        if (lastCon != null && ordered && !lastCon.finished.get()) {
-            throw new IOException("The ordered consumer is already receiving messages. Ordered Consumer does not allow multiple instances at time.");
+        if (lastCon != null && ordered && !lastCon.isTerminated()) {
+            throw new IOException("The ordered consumer is already receiving messages. Ordered Consumer does not allow"
+                + " multiple instances at time. Wait for the drain() of the previous one to complete, or close() it.");
         }
     }
 
