@@ -298,6 +298,8 @@ public class Options {
 
     /**
      * Controls when the {@link ReconnectDelayHandler} is invoked during reconnect attempts.
+     * With a {@link ReconnectToServerHandler}, it also controls whether the first server the handler picks without a
+     * delay of its own is waited for; each later one is, see {@link ServerSelection#of(PoolServer)}.
      */
     public enum ReconnectDelayBehavior {
         /**
@@ -516,6 +518,11 @@ public class Options {
      * {@link Builder#reconnectDelayHandler(ReconnectDelayHandler) reconnectDelayHandler}.
      */
     public static final String PROP_RECONNECT_DELAY_HANDLER_CLASS = PFX + "reconnect.delay.handler.class";
+    /**
+     * Property used to set class name for the ReconnectToServerHandler implementation
+     * {@link Builder#reconnectToServerHandler(ReconnectToServerHandler) reconnectToServerHandler}.
+     */
+    public static final String PROP_RECONNECT_TO_SERVER_HANDLER_CLASS = PFX + "reconnect.to.server.handler.class";
     /**
      * Property used to configure a builder from a Properties object. {@value}, see {@link Builder#reconnectDelayBehavior(Options.ReconnectDelayBehavior)
      * reconnectDelayBehavior}. Value is the name of a {@link ReconnectDelayBehavior} constant (e.g. {@code BeforeSubsequentRounds}, {@code BeforeAllRounds}).
@@ -966,6 +973,7 @@ public class Options {
     private final AuthHandler authHandler;
     private final ReconnectDelayHandler reconnectDelayHandler;
     private final ReconnectDelayBehavior reconnectDelayBehavior;
+    private final ReconnectToServerHandler reconnectToServerHandler;
 
     private final ErrorListener errorListener;
     private final TimeTraceLogger timeTraceLogger;
@@ -1144,6 +1152,7 @@ public class Options {
         private AuthHandler authHandler;
         private ReconnectDelayHandler reconnectDelayHandler;
         private ReconnectDelayBehavior reconnectDelayBehavior = ReconnectDelayBehavior.BeforeSubsequentRounds;
+        private ReconnectToServerHandler reconnectToServerHandler;
 
         private ErrorListener errorListener = null;
         private TimeTraceLogger timeTraceLogger = null;
@@ -1267,6 +1276,7 @@ public class Options {
 
             classnameProperty(props, PROP_RECONNECT_DELAY_HANDLER_CLASS, o -> this.reconnectDelayHandler = (ReconnectDelayHandler) o);
             stringProperty(props, PROP_RECONNECT_DELAY_BEHAVIOR, s -> this.reconnectDelayBehavior = ReconnectDelayBehavior.get(s));
+            classnameProperty(props, PROP_RECONNECT_TO_SERVER_HANDLER_CLASS, o -> this.reconnectToServerHandler = (ReconnectToServerHandler) o);
             durationProperty(props, PROP_CONNECTION_TIMEOUT, d -> this.connectionTimeout = d);
             intProperty(props, PROP_SOCKET_READ_TIMEOUT_MS, i -> this.socketReadTimeoutMillis = i);
             durationProperty(props, PROP_SOCKET_WRITE_TIMEOUT, d -> this.socketWriteTimeout = d);
@@ -2089,6 +2099,20 @@ public class Options {
         }
 
         /**
+         * Set the {@link ReconnectToServerHandler ReconnectToServerHandler} that picks the server of each reconnect
+         * attempt, and the wait before it is dialed. It picks among the servers of a {@code NatsServerPool}: the one
+         * the client creates, or one set with {@link #serverPool(ServerPool) serverPool}, a subclass included.
+         * {@link #build()} refuses it with any other pool.
+         *
+         * @param handler the handler, or null to let the client choose
+         * @return the Builder for chaining
+         */
+        public Builder reconnectToServerHandler(ReconnectToServerHandler handler) {
+            this.reconnectToServerHandler = handler;
+            return this;
+        }
+
+        /**
          * Set the {@link ErrorListener ErrorListener} to receive asynchronous error events related to this
          * connection.
          *
@@ -2556,6 +2580,12 @@ public class Options {
                 throw new IllegalStateException("Options can't have token and username");
             }
 
+            if (reconnectToServerHandler != null && serverPool != null && !(serverPool instanceof NatsServerPool)) {
+                throw new IllegalStateException("A reconnect-to-server handler needs a server pool that is a"
+                    + " NatsServerPool, and " + serverPool.getClass().getName() + " is not. Extend NatsServerPool,"
+                    + " or remove the handler and pick the servers in the pool itself.");
+            }
+
             if (inboxPrefix == null) {
                 inboxPrefix = DEFAULT_INBOX_PREFIX;
             }
@@ -2774,6 +2804,7 @@ public class Options {
             this.authHandler = o.authHandler;
             this.reconnectDelayHandler = o.reconnectDelayHandler;
             this.reconnectDelayBehavior = o.reconnectDelayBehavior;
+            this.reconnectToServerHandler = o.reconnectToServerHandler;
 
             this.errorListener = o.errorListener;
             this.timeTraceLogger = o.timeTraceLogger;
@@ -2861,6 +2892,7 @@ public class Options {
         this.authHandler = b.authHandler;
         this.reconnectDelayHandler = b.reconnectDelayHandler;
         this.reconnectDelayBehavior = b.reconnectDelayBehavior;
+        this.reconnectToServerHandler = b.reconnectToServerHandler;
 
         this.errorListener = b.errorListener;
         this.timeTraceLogger = b.timeTraceLogger;
@@ -3271,6 +3303,14 @@ public class Options {
      */
     public ReconnectDelayBehavior reconnectDelayBehavior() {
         return this.reconnectDelayBehavior;
+    }
+
+    /**
+     * the reconnect-to-server handler, or null, see {@link Builder#reconnectToServerHandler(ReconnectToServerHandler) reconnectToServerHandler()} in the builder doc
+     * @return the handler
+     */
+    public ReconnectToServerHandler getReconnectToServerHandler() {
+        return this.reconnectToServerHandler;
     }
 
     /**

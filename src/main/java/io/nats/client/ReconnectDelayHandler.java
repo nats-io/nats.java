@@ -18,6 +18,8 @@ import java.time.Duration;
 /**
  * Allows the developer to provide the duration of time to before reconnecting a second or more
  * time through the servers list
+ * <p>With a {@link ReconnectToServerHandler}, {@link #getWaitTime(long)} is also asked before a server it picks
+ * without a delay of its own, with the count of picks before that one, see {@link ServerSelection#of(PoolServer)}.</p>
  */
 public interface ReconnectDelayHandler {
 

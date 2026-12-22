@@ -14,6 +14,7 @@
 package io.nats.client.impl;
 
 import io.nats.client.Options;
+import io.nats.client.PoolServer;
 import io.nats.client.ServerPool;
 import io.nats.client.support.NatsConstants;
 import io.nats.client.support.NatsUri;
@@ -440,6 +441,81 @@ public class NatsServerPool implements ServerPool {
     @Override
     public boolean hasSecureServer() {
         return hasSecureServer;
+    }
+
+    /**
+     * The servers of the list as a {@code ReconnectToServerHandler} is shown them. A server that has had every attempt
+     * the options allow has left the list already, see {@link #connectFailed(NatsUri)}.
+     * @return the snapshot, empty when the list is
+     */
+    @NonNull
+    List<@NonNull PoolServer> poolServers() {
+        listLock.lock();
+        try {
+            List<PoolServer> servers = new ArrayList<>();
+            for (ServerPoolEntry entry : entryList) {
+                servers.add(new Snapshot(entry.nuri.toString(), entry.failedAttempts, entry.isGossiped));
+            }
+            return servers;
+        }
+        finally {
+            listLock.unlock();
+        }
+    }
+
+    /**
+     * The server of the list whose url is the given one, as {@link #getServerList()} writes it, so with the name and
+     * the user info it inherited, if any.
+     * @param url the url
+     * @return the server, or null when the list has none under that url
+     */
+    @Nullable
+    NatsUri findServer(@NonNull String url) {
+        listLock.lock();
+        try {
+            for (ServerPoolEntry entry : entryList) {
+                if (entry.nuri.toString().equals(url)) {
+                    return entry.nuri;
+                }
+            }
+            return null;
+        }
+        finally {
+            listLock.unlock();
+        }
+    }
+
+    // a server of the list as poolServers shows it, which does not change afterward
+    static final class Snapshot implements PoolServer {
+        private final String url;
+        private final int failedAttempts;
+        private final boolean discovered;
+
+        Snapshot(String url, int failedAttempts, boolean discovered) {
+            this.url = url;
+            this.failedAttempts = failedAttempts;
+            this.discovered = discovered;
+        }
+
+        @Override
+        public @NonNull String getUrl() {
+            return url;
+        }
+
+        @Override
+        public int getFailedAttempts() {
+            return failedAttempts;
+        }
+
+        @Override
+        public boolean isDiscovered() {
+            return discovered;
+        }
+
+        @Override
+        public @NonNull String toString() {
+            return NatsUri.redactUrl(url);
+        }
     }
 
     protected int findEquivalent(List<NatsUri> list, NatsUri toFind) {
