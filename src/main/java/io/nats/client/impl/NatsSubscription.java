@@ -113,6 +113,10 @@ class NatsSubscription extends NatsConsumer implements Subscription {
         this.dispatcherPending.decrementAndGet();
     }
 
+    long getDispatcherPending() {
+        return this.dispatcherPending.get();
+    }
+
     @Override
     boolean isDrained() {
         // A subscription on a dispatcher has no queue of its own, so the pending count of NatsConsumer, -1, would make

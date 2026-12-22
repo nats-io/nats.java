@@ -137,6 +137,10 @@ public interface JetStreamSubscription extends Subscription {
      * from <code>sub.nextMessage(...)</code> to only return regular JetStream messages.
      * This can only be used when the subscription is pull based.
      * ! Pull subscriptions only. Push subscription will throw IllegalStateException
+     * <p>
+     * The whole batch is taken from the subscription at once, so for a drain every message of it counts as handled
+     * when this returns: acknowledge the batch before the connection is drained or closed, since an acknowledgement
+     * fails once the connection is closed.
      *
      * @param batchSize the size of the batch
      * @param maxWait the maximum time to wait to collect messages for the batch.
@@ -152,6 +156,10 @@ public interface JetStreamSubscription extends Subscription {
      * from <code>sub.nextMessage(...)</code> to only return regular JetStream messages.
      * This can only be used when the subscription is pull based.
      * ! Pull subscriptions only. Push subscription will throw IllegalStateException
+     * <p>
+     * The whole batch is taken from the subscription at once, so for a drain every message of it counts as handled
+     * when this returns: acknowledge the batch before the connection is drained or closed, since an acknowledgement
+     * fails once the connection is closed.
      *
      * @param batchSize the size of the batch
      * @param maxWaitMillis the maximum time to wait to collect messages for the batch, in milliseconds.

@@ -17,6 +17,8 @@ import io.nats.client.*;
 import io.nats.client.api.ConsumerInfo;
 
 import java.io.IOException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.locks.ReentrantLock;
 
 class NatsMessageConsumer extends NatsMessageConsumerBase implements PullManagerObserver {
     protected final ConsumeOptions consumeOpts;
@@ -28,6 +30,12 @@ class NatsMessageConsumer extends NatsMessageConsumerBase implements PullManager
     protected final long thresholdBytes;
     protected final boolean isTrackingBytes;
 
+    // The pending counters are written by the reader thread (a message or a status arrives), by the dispatcher or the
+    // application's thread (a message is handled or taken), and by the thread of a re-subscribe. Every entry point that
+    // touches them takes this lock, which also orders a re-pull against the start of a drain (markDraining), so a pull
+    // goes out before the drain's UNSUB or not at all. Subscribing is never done under it: for an ordered consumer that
+    // is a JetStream API request whose reply the reader thread delivers, and the reader may be waiting for this lock.
+    protected final ReentrantLock pendingLock;
     protected int pendingReceivedMessages;
     protected long pendingReceivedBytes;
     protected boolean noReceivedArePending;
@@ -48,6 +56,7 @@ class NatsMessageConsumer extends NatsMessageConsumerBase implements PullManager
         this.consumeOpts = consumeOpts;
         this.userDispatcher = userDispatcher;
         this.userMessageHandler = userMessageHandler;
+        this.pendingLock = new ReentrantLock();
 
         int bm = consumeOpts.getBatchSize();
         long bb = consumeOpts.getBatchBytes();
@@ -64,6 +73,18 @@ class NatsMessageConsumer extends NatsMessageConsumerBase implements PullManager
         doSub(true);
     }
 
+    @Override
+    protected void markDraining(CompletableFuture<Boolean> future) {
+        pendingLock.lock();
+        try {
+            super.markDraining(future);
+        }
+        finally {
+            pendingLock.unlock();
+        }
+    }
+
+    // under pendingLock
     protected void fullResetPending() {
         pendingReceivedMessages = 0;
         pendingReceivedBytes = 0;
@@ -74,6 +95,7 @@ class NatsMessageConsumer extends NatsMessageConsumerBase implements PullManager
         processedHasCrossedThreshold = true;
     }
 
+    // under pendingLock
     protected void statusAdjustPending(int messages, long bytes) {
         pendingReceivedMessages = Math.max(0, pendingReceivedMessages - messages);
         pendingReceivedBytes = Math.max(0, pendingReceivedBytes - bytes);
@@ -84,6 +106,7 @@ class NatsMessageConsumer extends NatsMessageConsumerBase implements PullManager
         processedHasCrossedThreshold = pendingProcessedMessages < thresholdMessages || (isTrackingBytes && pendingProcessedBytes < thresholdBytes);
     }
 
+    // under pendingLock
     protected void aboutToPull(int messages, long bytes) {
         pendingReceivedMessages += messages;
         pendingReceivedBytes += bytes;
@@ -95,48 +118,71 @@ class NatsMessageConsumer extends NatsMessageConsumerBase implements PullManager
     }
 
     protected void updateProcessed(Message msg) {
-        pendingProcessedMessages = Math.max(0, pendingProcessedMessages - 1);
-        if (pendingProcessedMessages < thresholdMessages) {
-            processedHasCrossedThreshold = true;
+        pendingLock.lock();
+        try {
+            pendingProcessedMessages = Math.max(0, pendingProcessedMessages - 1);
+            if (pendingProcessedMessages < thresholdMessages) {
+                processedHasCrossedThreshold = true;
+            }
+            if (isTrackingBytes) {
+                pendingProcessedBytes = Math.max(0, pendingProcessedBytes - msg.consumeByteCount());
+                processedHasCrossedThreshold |= pendingProcessedBytes < thresholdBytes;
+            }
+            afterPendingUpdated();
         }
-        if (isTrackingBytes) {
-            pendingProcessedBytes = Math.max(0, pendingProcessedBytes - msg.consumeByteCount());
-            processedHasCrossedThreshold |= pendingProcessedBytes < thresholdBytes;
+        finally {
+            pendingLock.unlock();
         }
-        afterPendingUpdated();
     }
 
     @Override
     public void messageReceived(Message msg) {
-        pendingReceivedMessages = Math.max(0, pendingReceivedMessages - 1);
-        if (pendingReceivedMessages == 0) {
-            noReceivedArePending = true;
+        pendingLock.lock();
+        try {
+            pendingReceivedMessages = Math.max(0, pendingReceivedMessages - 1);
+            if (pendingReceivedMessages == 0) {
+                noReceivedArePending = true;
+            }
+            if (isTrackingBytes) {
+                pendingReceivedBytes = Math.max(0, pendingReceivedBytes - msg.consumeByteCount());
+                noReceivedArePending |= pendingReceivedBytes == 0;
+            }
+            afterPendingUpdated();
         }
-        if (isTrackingBytes) {
-            pendingReceivedBytes = Math.max(0, pendingReceivedBytes - msg.consumeByteCount());
-            noReceivedArePending |= pendingReceivedBytes == 0;
+        finally {
+            pendingLock.unlock();
         }
-        afterPendingUpdated();
     }
 
     @Override
     public void pullCompletedWithStatus(int messages, long bytes) {
-        if (messages == -1) {
-            // status without Nats-Pending-* headers
-            fullResetPending();
+        pendingLock.lock();
+        try {
+            if (messages == -1) {
+                // status without Nats-Pending-* headers
+                fullResetPending();
+            }
+            else {
+                statusAdjustPending(messages, bytes);
+            }
+            afterPendingUpdated();
         }
-        else {
-            statusAdjustPending(messages, bytes);
+        finally {
+            pendingLock.unlock();
         }
-        afterPendingUpdated();
     }
 
+    // Called by the heartbeat alarm, and by the ordered manager when the consumer sequence has a gap; never on the
+    // reader thread, so it may hold stateLock while it subscribes again.
     @Override
     public void pullTerminatedByError() {
-        if (stopped.get()) {
-            fullClose();
-        }
-        else {
+        synchronized (stateLock) {
+            // A drain or a close is ending this consumer. It is not subscribed again: a new subscription would outlive
+            // the drain, which ends the one it knows, and would undo a close. What was received is the drain's to hand
+            // over or the close's to discard.
+            if (isDraining() || stopped.get()) {
+                return;
+            }
             try {
                 shutdownSub();
                 doSub(false);
@@ -160,9 +206,17 @@ class NatsMessageConsumer extends NatsMessageConsumerBase implements PullManager
         try {
             stopped.set(false);
             finished.set(false);
-            super.initSub(subscriptionMaker.subscribe(mh, userDispatcher, pmm, null), !first);
-            fullResetPending();
-            rePull();
+            // not under pendingLock, see the comment on the lock
+            NatsJetStreamPullSubscription newSub = subscriptionMaker.subscribe(mh, userDispatcher, pmm, null);
+            pendingLock.lock();
+            try {
+                super.initSub(newSub, !first);
+                fullResetPending();
+                rePull();
+            }
+            finally {
+                pendingLock.unlock();
+            }
         }
         catch (JetStreamApiException | IOException e) {
             if (first) {
@@ -173,24 +227,34 @@ class NatsMessageConsumer extends NatsMessageConsumerBase implements PullManager
     }
 
     private void resetOnException() {
-        fullResetPending();
+        pendingLock.lock();
+        try {
+            fullResetPending();
+        }
+        finally {
+            pendingLock.unlock();
+        }
         pmm.updateLastMessageReceived();
         pmm.initOrResetHeartbeatTimer();
     }
 
+    // under pendingLock
     protected void afterPendingUpdated() {
-        if (stopped.get()) {
-            pmm.shutdownHeartbeatTimer();
-            if (noReceivedArePending) {
-                fullClose();
-            }
+        // A drain or a close stopped this consumer: no more pulls. The subscription is theirs to end: closing it here,
+        // as a stop once did when everything had been received, would discard what was still queued for the handler.
+        if (stopped.get() || isDraining()) {
+            return;
         }
-        else if (forcePull || processedHasCrossedThreshold) {
+        if (forcePull || processedHasCrossedThreshold) {
             rePull();
         }
     }
 
+    // under pendingLock
     protected void rePull() {
+        if (isDraining()) {
+            return; // nothing is asked for once a drain starts, see markDraining
+        }
         int rePullMessages = Math.max(1, consumeOpts.getBatchSize() - pendingProcessedMessages);
         long rePullBytes = consumeOpts.getBatchBytes() == 0 ? 0 : consumeOpts.getBatchBytes() - pendingProcessedBytes;
         PinnablePullRequestOptions pro = new PinnablePullRequestOptions(pmm.currentPinId,

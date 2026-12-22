@@ -67,10 +67,11 @@ import java.util.concurrent.CompletableFuture;
  *
  *  js.publish("foo.joe", "Hello World".getBytes());
  *
- *  //Wait a moment, then stop and close the MessageConsumer
+ *  //Wait a moment, then drain the MessageConsumer: no more pull requests, and every message
+ *  //already received is handed to the handler before the future completes
  *  Thread.sleep(3000);
- *  mc.stop();   //Stops pull requests
- *  mc.close();  //Unsubcribes
+ *  boolean drained = mc.drain(Duration.ofSeconds(10)).get();
+ *  mc.close();  //Unsubscribes; after a completed drain there is nothing left to discard
  *
  *  </pre>
  *

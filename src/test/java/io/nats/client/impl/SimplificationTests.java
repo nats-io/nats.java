@@ -29,11 +29,13 @@ import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static io.nats.client.BaseConsumeOptions.*;
 import static io.nats.client.support.NatsConstants.GREATER_THAN;
@@ -539,8 +541,10 @@ public class SimplificationTests extends JetStreamTestBase {
         });
     }
 
-    private void _testIterableBasic(JetStream js, int stopCount, IterableConsumer consumer, String subject) throws InterruptedException {
+    private void _testIterableBasic(JetStream js, int stopCount, IterableConsumer consumer, String subject) throws Exception {
         AtomicInteger count = new AtomicInteger();
+        AtomicReference<CompletableFuture<Boolean>> drain = new AtomicReference<>();
+        AtomicReference<Throwable> consumeError = new AtomicReference<>();
         Thread consumeThread = new Thread(() -> {
             try {
                 while (count.get() < stopCount) {
@@ -552,17 +556,19 @@ public class SimplificationTests extends JetStreamTestBase {
                 }
 
                 Thread.sleep(50); // allows more messages to come across
-                consumer.stop();
+                drain.set(consumer.drain(Duration.ofSeconds(10)));
 
-                Message msg = consumer.nextMessage(1000);
-                while (msg != null) {
-                    msg.ack();
-                    count.incrementAndGet();
-                    msg = consumer.nextMessage(1000);
+                // the drain hands over what was received, then the consumer is terminated
+                while (!consumer.isTerminated()) {
+                    Message msg = consumer.nextMessage(1000);
+                    if (msg != null) {
+                        msg.ack();
+                        count.incrementAndGet();
+                    }
                 }
             }
-            catch (Exception e) {
-                fail(e);
+            catch (Throwable t) {
+                consumeError.set(t);
             }
         });
         consumeThread.start();
@@ -575,7 +581,9 @@ public class SimplificationTests extends JetStreamTestBase {
         publisher.stop();
         pubThread.join();
 
-        assertTrue(count.get() > 500);
+        assertNull(consumeError.get());
+        assertTrue(drain.get().get(1, TimeUnit.SECONDS), "the drain handed over everything received");
+        assertNull(consumer.nextMessage(100));
     }
 
     @Test
@@ -610,7 +618,7 @@ public class SimplificationTests extends JetStreamTestBase {
             try (MessageConsumer mcon = consumerContext.consume(handler)) {
                 validateConsumerName(consumerContext, mcon, tsc.consumerName());
                 latch.await();
-                stopAndWaitForFinished(mcon);
+                drainAndWait(mcon);
                 assertTrue(atomicCount.get() > 500);
             }
 
@@ -632,7 +640,7 @@ public class SimplificationTests extends JetStreamTestBase {
             try (MessageConsumer mcon = orderedConsumerContext.consume(handler)) {
                 validateConsumerNameForOrdered(orderedConsumerContext, mcon, null);
                 orderedLatch.await();
-                stopAndWaitForFinished(mcon);
+                drainAndWait(mcon);
                 assertTrue(atomicCount.get() > 500);
             }
 
@@ -653,22 +661,15 @@ public class SimplificationTests extends JetStreamTestBase {
             try (MessageConsumer mcon = orderedConsumerContextPrefixed.consume(handler)) {
                 validateConsumerNameForOrdered(orderedConsumerContextPrefixed, mcon, prefix);
                 orderedLatchPrefixed.await();
-                stopAndWaitForFinished(mcon);
+                drainAndWait(mcon);
                 assertTrue(atomicCount.get() > 500);
             }
         });
     }
 
-    private static void stopAndWaitForFinished(MessageConsumer mcon) throws InterruptedException {
-        mcon.stop();
-        int fin = 0;
-        while (!mcon.isFinished()) {
-            //noinspection BusyWait
-            Thread.sleep(10);
-            if (++fin >= 500) {
-                break;
-            }
-        }
+    private static void drainAndWait(MessageConsumer mcon) throws Exception {
+        assertTrue(mcon.drain(Duration.ofSeconds(10)).get(20, TimeUnit.SECONDS));
+        assertTrue(mcon.isTerminated());
     }
 
     @Test
@@ -1389,16 +1390,19 @@ public class SimplificationTests extends JetStreamTestBase {
             // can't do others while doing iterate
             ConsumeOptions copts = ConsumeOptions.builder().batchSize(10).build();
             try (IterableConsumer ic = occtx.iterate(copts)) {
-                ic.stop();
                 m = ic.nextMessage(1000);
-                while (m != null) {
-                    assertEquals(seq, m.metaData().streamSequence());
-                    if (!ic.isFinished()) {
-                        validateCantCallOtherMethods(occtx);
-                    }
-                    ++seq;
+                assertNotNull(m);
+                assertEquals(seq++, m.metaData().streamSequence());
+                validateCantCallOtherMethods(occtx);
+                // the drain hands over what the consumer received, then it is terminated and others can be done
+                CompletableFuture<Boolean> drain = ic.drain(Duration.ofSeconds(5));
+                while (!ic.isTerminated()) {
                     m = ic.nextMessage(1000);
+                    if (m != null) {
+                        assertEquals(seq++, m.metaData().streamSequence());
+                    }
                 }
+                assertTrue(drain.get(1, TimeUnit.SECONDS));
             }
 
             // can do others now
@@ -1409,7 +1413,6 @@ public class SimplificationTests extends JetStreamTestBase {
             int last = Math.min(seq + 10, 9999);
             try (FetchConsumer fc = occtx.fetchMessages(last - seq)) {
                 while (seq < last) {
-                    fc.stop();
                     m = fc.nextMessage();
                     assertNotNull(m);
                     assertEquals(seq, m.metaData().streamSequence());

@@ -1,4 +1,4 @@
-// Copyright 2020-2023 The NATS Authors
+// Copyright 2020-2026 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at:
@@ -28,9 +28,10 @@ class NatsFetchConsumer extends NatsMessageConsumerBase implements FetchConsumer
     private final String pullSubject;
     private long startNanos;
     private final boolean isTrackingBytes;
+    // the counters are written by the reader thread alone; the flag is read by the application's thread as well
     private int pendingReceivedMessages;
     private long pendingReceivedBytes;
-    private boolean noReceivedArePending;
+    private volatile boolean noReceivedArePending;
 
     NatsFetchConsumer(SimplifiedSubscriptionMaker subscriptionMaker,
                       ConsumerInfo cachedConsumerInfo,
@@ -94,6 +95,7 @@ class NatsFetchConsumer extends NatsMessageConsumerBase implements FetchConsumer
     @Override
     public void pullTerminatedByError() {
         noReceivedArePending = true;
+        closed.set(true); // an error ends the fetch, and what it still held is dropped
         fullClose();
     }
 
