@@ -33,6 +33,11 @@ class NatsSubscription extends NatsConsumer implements Subscription {
 
     private final AtomicLong unSubMessageLimit;
 
+    // On a dispatcher: the messages of this subscription in the dispatcher's queue or in its handler. Counted up when
+    // the connection queues a message for it, before the push, and down when the dispatcher is done with the message:
+    // its handler returned, or it was skipped.
+    private final AtomicLong dispatcherPending;
+
     private Function<NatsMessage, Boolean> beforeQueueProcessor;
 
     NatsSubscription(String sid, String subject, String queueName, NatsConnection connection, NatsDispatcher dispatcher) {
@@ -42,6 +47,7 @@ class NatsSubscription extends NatsConsumer implements Subscription {
         this.sid = sid;
         this.dispatcher = dispatcher;
         this.unSubMessageLimit = new AtomicLong(-1);
+        this.dispatcherPending = new AtomicLong();
 
         if (this.dispatcher == null) {
             this.incoming = new ConsumerMessageQueue();
@@ -97,6 +103,26 @@ class NatsSubscription extends NatsConsumer implements Subscription {
 
     String getSID() {
         return this.sid;
+    }
+
+    void incrementDispatcherPending() {
+        this.dispatcherPending.incrementAndGet();
+    }
+
+    void decrementDispatcherPending() {
+        this.dispatcherPending.decrementAndGet();
+    }
+
+    @Override
+    boolean isDrained() {
+        // A subscription on a dispatcher has no queue of its own, so the pending count of NatsConsumer, -1, would make
+        // it drained at once, while messages for it still wait in the dispatcher's queue. It has drained when the
+        // dispatcher is done with every message queued for it. Once invalidated it has no dispatcher, and nothing
+        // left to drain, as a subscription without a queue.
+        if (this.dispatcher != null) {
+            return isDraining() && this.dispatcherPending.get() <= 0;
+        }
+        return super.isDrained();
     }
 
     NatsDispatcher getNatsDispatcher() {

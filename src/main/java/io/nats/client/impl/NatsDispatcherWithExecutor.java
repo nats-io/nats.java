@@ -15,10 +15,16 @@ package io.nats.client.impl;
 
 import io.nats.client.MessageHandler;
 
+import java.util.concurrent.atomic.AtomicLong;
+
 class NatsDispatcherWithExecutor extends NatsDispatcher {
+
+    // the handlers handed to the executor that have not returned yet
+    private final AtomicLong handlersRunning;
 
     NatsDispatcherWithExecutor(NatsConnection conn, MessageHandler handler) {
         super(conn, handler);
+        this.handlersRunning = new AtomicLong();
     }
 
     @Override
@@ -28,6 +34,7 @@ class NatsDispatcherWithExecutor extends NatsDispatcher {
                 NatsMessage msg = this.incoming.pop(this.waitForMessage);
                 if (msg != null) {
                     NatsSubscription sub = msg.getNatsSubscription();
+                    boolean handedOver = false;
                     if (sub != null && sub.isActive()) {
                         MessageHandler handler = nonDefaultHandlerBySid.get(sub.getSID());
                         if (handler == null) {
@@ -39,22 +46,13 @@ class NatsDispatcherWithExecutor extends NatsDispatcher {
                         if (handler != null) {
                             sub.incrementDeliveredCount();
                             this.incrementDeliveredCount();
-
-                            MessageHandler finalHandler = handler;
-                            connection.getExecutor().execute(() -> {
-                                try {
-                                    finalHandler.onMessage(msg);
-                                } catch (Exception exp) {
-                                    connection.processException(exp);
-                                } catch (Error err) {
-                                    connection.processException(new Exception(err));
-                                }
-
-                                if (sub.reachedUnsubLimit()) {
-                                    connection.invalidate(sub);
-                                }
-                            });
+                            handOver(sub, handler, msg);
+                            handedOver = true; // counted down when its handler returns
                         }
+                    }
+                    if (sub != null && !handedOver) {
+                        // skipped, the message no longer holds up the drain of its subscription
+                        sub.decrementDispatcherPending();
                     }
                 }
 
@@ -73,5 +71,48 @@ class NatsDispatcherWithExecutor extends NatsDispatcher {
             this.running.set(false);
             this.thread = null;
         }
+    }
+
+    // Hands the message to its handler on the executor. The message counts as handled, for the drain of its
+    // subscription and of this dispatcher, when the handler has returned.
+    private void handOver(NatsSubscription sub, MessageHandler handler, NatsMessage msg) {
+        handlersRunning.incrementAndGet();
+        boolean handedOver = false;
+        try {
+            connection.getExecutor().execute(() -> {
+                try {
+                    try {
+                        handler.onMessage(msg);
+                    } catch (Exception exp) {
+                        connection.processException(exp);
+                    } catch (Error err) {
+                        connection.processException(new Exception(err));
+                    }
+
+                    if (sub.reachedUnsubLimit()) {
+                        connection.invalidate(sub);
+                    }
+                }
+                finally {
+                    // whatever happened above, or the drains waiting for this count never complete
+                    sub.decrementDispatcherPending();
+                    handlersRunning.decrementAndGet();
+                }
+            });
+            handedOver = true;
+        }
+        finally {
+            if (!handedOver) { // the executor refused the task
+                sub.decrementDispatcherPending();
+                handlersRunning.decrementAndGet();
+            }
+        }
+    }
+
+    // The loop of this dispatcher hands each message to the executor and goes on, so the loop being done and the queue
+    // empty does not make it drained: the handlers it handed messages to must have returned too.
+    @Override
+    public boolean isDrained() {
+        return super.isDrained() && handlersRunning.get() == 0;
     }
 }

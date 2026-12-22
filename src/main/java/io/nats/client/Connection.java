@@ -489,6 +489,10 @@ public interface Connection extends AutoCloseable {
      * timeout, and the drain goes on over the new connection. If the connection closes or is lost before the initial
      * flush completes, this method closes the connection and throws a TimeoutException; the messages already received
      * are not delivered then.
+     * <p>
+     * The drain completes only when the message handlers have returned, so do not wait on its future in a message
+     * handler of this connection: call drain and return. Waiting there blocks until the timeout, and the future holds
+     * false; with no timeout it blocks forever.
      *
      * @param timeout The time to wait for the drain to succeed, pass 0 or null to wait
      *                    forever. Drain involves moving messages to and from the server

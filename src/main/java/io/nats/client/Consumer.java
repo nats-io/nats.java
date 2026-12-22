@@ -116,7 +116,11 @@ public interface Consumer {
      * 
      * A future is used to allow this call to be treated as synchronous or asynchronous as
      * needed by the application.
-     * 
+     * <p>
+     * The drain completes only when the message handlers have returned, so do not wait on its future in a message
+     * handler of the subscription or dispatcher being drained: call drain and return. Waiting there blocks until the
+     * timeout, and the future holds false; with no timeout it blocks forever.
+     *
      * @param timeout The time to wait for the drain to succeed, pass 0 to wait
      *                    forever. Drain involves moving messages to and from the server
      *                    so a very short timeout is not recommended.

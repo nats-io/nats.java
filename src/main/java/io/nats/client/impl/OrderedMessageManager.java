@@ -80,13 +80,19 @@ class OrderedMessageManager extends PushMessageManager {
 
     private void handleErrorCondition() {
         try {
-            targetSid.set(null);
-            expectedExternalConsumerSeq.set(1); // consumer always starts with consumer sequence 1
-
             // 1. re-subscribe. This means killing the sub then making a new one.
             //    New sub needs a new deliverSubject
+            //    A subscription that is draining is not subscribed again, its drain would leave the new subscription
+            //    and consumer behind. After a gap, the messages that follow do not match the expected sequence and are
+            //    dropped, so the order still holds; the drain hands over the messages before the gap.
             String newDeliverSubject = sub.connection.createInbox();
-            sub.reSubscribe(newDeliverSubject);
+            boolean reSubscribed = sub.reSubscribeUnlessDraining(newDeliverSubject, () -> {
+                targetSid.set(null);
+                expectedExternalConsumerSeq.set(1); // consumer always starts with consumer sequence 1
+            });
+            if (!reSubscribed) {
+                return;
+            }
             targetSid.set(sub.getSID());
 
             // 2a. make a new consumer using the same "deliver" subject but with a new starting point, and a new name

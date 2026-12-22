@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 
 import static io.nats.client.support.NatsConstants.NANOS_PER_MILLI;
 
@@ -39,6 +40,9 @@ public class NatsJetStreamSubscription extends NatsSubscription implements JetSt
     protected String consumerName;
 
     protected MessageManager manager;
+
+    // orders the start of a drain and a re-subscribe of an ordered consumer, see reSubscribeUnlessDraining
+    private final Object reSubscribeLock = new Object();
 
     NatsJetStreamSubscription(String sid, String subject, String queueName,
                               NatsConnection connection, NatsDispatcher dispatcher,
@@ -80,6 +84,32 @@ public class NatsJetStreamSubscription extends NatsSubscription implements JetSt
     void invalidate() {
         manager.shutdown();
         super.invalidate();
+    }
+
+    // A drain hands over the messages already received, which can take longer than the heartbeat alarm period, and no
+    // message or heartbeat comes after its UNSUB: the alarm stops when the drain starts, so it does not fire for a
+    // subscription that is draining, and an ordered consumer is not subscribed again (see reSubscribeUnlessDraining).
+    @Override
+    void markDraining(CompletableFuture<Boolean> future) {
+        synchronized (reSubscribeLock) {
+            super.markDraining(future);
+        }
+        manager.shutdownHeartbeatTimer();
+    }
+
+    // Subscribes again on a new deliver subject, as an ordered consumer does, unless the subscription is draining:
+    // the drain unsubscribes the subscription it knows, and a new one would stay subscribed after the drain. The lock
+    // makes the drain unsubscribe the new subscription when this came first. beforeReSubscribe runs under the same
+    // lock, only when the re-subscribe goes ahead, so a drain that starts first finds the manager's state untouched.
+    boolean reSubscribeUnlessDraining(String newDeliverSubject, Runnable beforeReSubscribe) {
+        synchronized (reSubscribeLock) {
+            if (isDraining()) {
+                return false;
+            }
+            beforeReSubscribe.run();
+            reSubscribe(newDeliverSubject);
+            return true;
+        }
     }
 
     @Override

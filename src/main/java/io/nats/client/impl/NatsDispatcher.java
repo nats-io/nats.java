@@ -117,6 +117,10 @@ class NatsDispatcher extends NatsConsumer implements Dispatcher, Runnable {
                             }
                         }
                     }
+                    if (sub != null) {
+                        // handled or skipped, the message no longer holds up the drain of its subscription
+                        sub.decrementDispatcherPending();
+                    }
                 }
 
                 if (breakRunLoop()) {
@@ -181,11 +185,19 @@ class NatsDispatcher extends NatsConsumer implements Dispatcher, Runnable {
         return subWithDefaultHandlerBySubject.isEmpty() && subWithNonDefaultHandlerBySid.isEmpty();
     }
 
+    // A subscription that drains is not subscribed again, as for a subscription without a dispatcher: it stays in the
+    // maps until the dispatcher is done with the messages queued for it, and must not get new ones meanwhile
     void resendSubscriptions() {
-        this.subWithDefaultHandlerBySubject.forEach((subject, sub) ->
-            connection.sendSubscriptionMessage(sub.getSID(), subject, sub.getQueueName(), true));
-        this.subWithNonDefaultHandlerBySid.forEach((sid, sub) ->
-            connection.sendSubscriptionMessage(sid, sub.getSubject(), sub.getQueueName(), true));
+        this.subWithDefaultHandlerBySubject.forEach((subject, sub) -> {
+            if (!sub.isDraining()) {
+                connection.sendSubscriptionMessage(sub.getSID(), subject, sub.getQueueName(), true);
+            }
+        });
+        this.subWithNonDefaultHandlerBySid.forEach((sid, sub) -> {
+            if (!sub.isDraining()) {
+                connection.sendSubscriptionMessage(sid, sub.getSubject(), sub.getQueueName(), true);
+            }
+        });
     }
 
     // Remove this sub from all of our tracking maps.
