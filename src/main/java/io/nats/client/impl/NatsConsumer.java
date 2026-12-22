@@ -189,9 +189,8 @@ abstract class NatsConsumer implements Consumer {
     }
 
     boolean isDrained() {
-        // <= 0 not == 0: the count is -1 once the queue is gone, and a consumer with no
-        // queue has nothing left to drain. cleanUpAfterDrain() invalidates before drain()
-        // completes its future, so this is read in that state on every drain.
+        // The count is -1 once the queue is gone, and a consumer with no queue has
+        // nothing left to drain. Capture the drain result before cleanup removes it.
         return isDraining() && this.getPendingMessageCount() <= 0;
     }
 
@@ -203,7 +202,7 @@ abstract class NatsConsumer implements Consumer {
     * @param timeout The time to wait for the drain to succeed, pass 0 to wait
     *                    forever. Drain involves moving messages to and from the server
     *                    so a very short timeout is not recommended.
-    * @return A future that can be used to check if the drain has completed
+    * @return A future containing true if draining succeeded, or false if it timed out or was interrupted
     * @throws InterruptedException if the thread is interrupted
     */
    public CompletableFuture<Boolean> drain(Duration timeout) throws InterruptedException {
@@ -215,31 +214,40 @@ abstract class NatsConsumer implements Consumer {
            return this.getDrainingFuture();
        }
 
+       // one budget for the whole drain, counted from this call, as for the drain of the connection: the flush and the
+       // wait for the consumer to drain share it
+       final long startNanos = NatsSystemClock.nanoTime();
+       final long budgetNanos = NatsConnection.drainBudgetNanos(timeout);
+
        final CompletableFuture<Boolean> tracker = new CompletableFuture<>();
        this.markDraining(tracker);
        this.sendUnsubForDrain();
 
        try {
-            this.connection.flush(timeout); // Flush and wait up to the timeout
+           // Flush and wait up to the time left
+           this.connection.flush(drainFlushTimeout(timeout, startNanos, budgetNanos));
        } catch (TimeoutException e) {
            this.connection.processException(e);
        }
 
        this.markUnsubedForDrain();
 
-        // Wait for the timeout or consumer is drained
+        // Wait for the time left or consumer is drained
         // Skipped if conn is draining
         connection.getExecutor().submit(() -> {
+            boolean drained = false;
             try {
-                long timeoutNanos = (timeout == null || timeout.toNanos() <= 0)
-                    ? Long.MAX_VALUE : timeout.toNanos();
-                long startTime = System.nanoTime();
-                while (NatsSystemClock.nanoTime() - startTime < timeoutNanos && !Thread.interrupted()) {
+                while (NatsConnection.drainTimeLeftNanos(startNanos, budgetNanos) > 0 && !Thread.interrupted()) {
                     if (this.isDrained()) {
+                        drained = true;
                         break;
                     }
                     //noinspection BusyWait
                     Thread.sleep(1); // Sleep 1 milli
+                }
+                if (!drained) {
+                    // the budget can run out during the flush or the sleep, after the consumer drained
+                    drained = this.isDrained();
                 }
 
                 this.cleanUpAfterDrain();
@@ -247,12 +255,22 @@ abstract class NatsConsumer implements Consumer {
                 this.connection.processException(e);
                 Thread.currentThread().interrupt();
             } finally {
-                tracker.complete(this.isDrained());
+                tracker.complete(drained);
             }
        });
 
        return getDrainingFuture();
    }
+
+    // The timeout of the flush of a drain: the time left of the drain's budget, at least a nanosecond, so a spent
+    // budget is not taken as no limit. A drain without a limit gives flush() its timeout as it came: null and negative
+    // do not wait for a connection, zero does; one too long to count in nanoseconds is zero, which waits without limit.
+    private static Duration drainFlushTimeout(Duration timeout, long startNanos, long budgetNanos) {
+        if (budgetNanos < 0) {
+            return timeout == null || timeout.isNegative() || timeout.isZero() ? timeout : Duration.ZERO;
+        }
+        return Duration.ofNanos(Math.max(1, NatsConnection.drainTimeLeftNanos(startNanos, budgetNanos)));
+    }
 
     /**
      * @return whether this consumer is still processing messages. For a

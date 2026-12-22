@@ -26,7 +26,10 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Collections;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -34,6 +37,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -85,6 +89,39 @@ public class DrainTests {
             assertTrue(tracker.get(1, TimeUnit.SECONDS));
             assertFalse(sub.isActive());
             assertEquals(((NatsConnection) subCon).getConsumerCount(), 0);
+        }
+    }
+
+    @Test
+    public void testSubDrainTimeoutReportsFailureAfterCleanup() throws Exception {
+        try (NatsTestServer ts = new NatsTestServer(false);
+             NatsConnection nc = (NatsConnection) Nats.connect(ts.getURI())) {
+            Subscription sub = nc.subscribe("draintest");
+            nc.publish("draintest", null);
+            nc.flush(Duration.ofSeconds(5));
+            assertEquals(1, sub.getPendingMessageCount());
+
+            CompletableFuture<Boolean> tracker = sub.drain(Duration.ofMillis(100));
+
+            assertFalse(tracker.get(5, TimeUnit.SECONDS), "An unread message must make the drain time out");
+            assertFalse(sub.isActive());
+            assertEquals(-1, sub.getPendingMessageCount(), "Cleanup must still invalidate the queue");
+            assertEquals(0, nc.getConsumerCount());
+        }
+    }
+
+    @Test
+    public void testEmptySubDrainReportsSuccessAfterCleanup() throws Exception {
+        try (NatsTestServer ts = new NatsTestServer(false);
+             NatsConnection nc = (NatsConnection) Nats.connect(ts.getURI())) {
+            Subscription sub = nc.subscribe("draintest");
+
+            CompletableFuture<Boolean> tracker = sub.drain(Duration.ofSeconds(5));
+
+            assertTrue(tracker.get(5, TimeUnit.SECONDS));
+            assertFalse(sub.isActive());
+            assertEquals(-1, sub.getPendingMessageCount());
+            assertEquals(0, nc.getConsumerCount());
         }
     }
 
@@ -1353,6 +1390,493 @@ public class DrainTests {
         }
         finally {
             lost.countDown();
+        }
+    }
+
+    // A mock server that answers no PING after an UNSUB, so the flush of a drain gets no PONG; with withMessage, it
+    // sends one message to each subscription when it is made.
+    private static NatsServerProtocolMock.Customizer noPongAfterUnsub(boolean withMessage) {
+        return (ts, r, w) -> {
+            boolean unsubSeen = false;
+            try {
+                String line;
+                while ((line = r.readLine()) != null) {
+                    if (line.startsWith("SUB")) {
+                        if (withMessage) {
+                            String[] parts = line.split(" "); // SUB <subject> <sid>
+                            w.write("MSG " + parts[1] + " " + parts[parts.length - 1] + " 0\r\n\r\n");
+                            w.flush();
+                        }
+                    }
+                    else if (line.startsWith("UNSUB")) {
+                        unsubSeen = true;
+                    }
+                    else if (line.startsWith("PING") && !unsubSeen) {
+                        w.write("PONG\r\n"); // the PING after the UNSUB is the drain's flush, and gets no PONG
+                        w.flush();
+                    }
+                }
+            }
+            catch (IOException e) {
+                // the client closed the connection
+            }
+        };
+    }
+
+    // The timeout of a subscription's drain is one budget, counted from the drain() call, as for the connection's
+    // drain. The server answers no PING after the UNSUB, so the drain's flush uses the whole budget, and an unread
+    // message keeps the subscription from draining. The drain ends at its timeout with false; it does not wait for the
+    // queue for another timeout after the flush.
+    @Test
+    public void testSubDrainTimeoutCountsFromTheDrainCall() throws Exception {
+        try (NatsServerProtocolMock ts = new NatsServerProtocolMock(noPongAfterUnsub(true));
+             Connection nc = Nats.connect(new Options.Builder().server(ts.getNatsLocalhostUri())
+                 .maxReconnects(0).build())) {
+            Subscription sub = nc.subscribe("drain.work");
+            nc.flush(Duration.ofSeconds(2));
+            assertEquals(1, sub.getPendingMessageCount(), "the message is queued, unread");
+
+            long start = System.nanoTime();
+            CompletableFuture<Boolean> tracker = sub.drain(Duration.ofSeconds(2));
+            assertFalse(tracker.get(10, TimeUnit.SECONDS), "the drain times out");
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertTrue(elapsedMillis >= 1900,
+                "the flush waits for its PONG within the timeout, took " + elapsedMillis + " ms");
+            assertTrue(elapsedMillis < 3000, "the drain ends at its timeout, took " + elapsedMillis + " ms");
+            assertFalse(sub.isActive());
+        }
+    }
+
+    // The flush of a subscription's drain spends the whole budget, as the server answers no PING after the UNSUB, so
+    // the wait for the subscription does not run. The subscription has nothing left: the drain looks at it once more
+    // when the budget is spent, and reports true.
+    @Test
+    public void testSubDrainWhoseBudgetIsSpentLooksAtTheSubscriptionOnceMore() throws Exception {
+        try (NatsServerProtocolMock ts = new NatsServerProtocolMock(noPongAfterUnsub(false));
+             Connection nc = Nats.connect(new Options.Builder().server(ts.getNatsLocalhostUri())
+                 .maxReconnects(0).build())) {
+            Subscription sub = nc.subscribe("drain.work");
+            nc.flush(Duration.ofSeconds(2));
+
+            CompletableFuture<Boolean> tracker = sub.drain(Duration.ofMillis(500));
+            assertTrue(tracker.get(5, TimeUnit.SECONDS), "the subscription has nothing left when the budget is spent");
+            assertFalse(sub.isActive());
+        }
+    }
+
+    // A subscription's drain without a limit, given as null or as a negative timeout, does not wait for a connection
+    // before its flush, as before the timeout became one budget; the drain hands over what the subscription holds.
+    @Test
+    public void testSubDrainWithNullOrNegativeTimeoutDoesNotWaitForAConnection() throws Exception {
+        ListenerForTesting listener = new ListenerForTesting();
+        ExecutorService es = Executors.newSingleThreadExecutor();
+        try (NatsTestServer ts = new NatsTestServer(false);
+             NatsConnection nc = (NatsConnection) Nats.connect(new Options.Builder().server(ts.getURI())
+                 .maxReconnects(-1).reconnectWait(Duration.ofMinutes(1))
+                 .connectionListener(listener).errorListener(listener).build())) {
+            Subscription subNull = nc.subscribe("drain.null");
+            Subscription subNegative = nc.subscribe("drain.negative");
+            nc.publish("drain.null", null);
+            nc.publish("drain.negative", null);
+            nc.flush(Duration.ofSeconds(2));
+            assertTrue(eventually(5000,
+                () -> subNull.getPendingMessageCount() == 1 && subNegative.getPendingMessageCount() == 1),
+                "the messages reach the subscriptions");
+
+            listener.prepForStatusChange(Events.DISCONNECTED);
+            ts.shutdown(true);
+            assertTrue(listener.waitForStatusChange(5, TimeUnit.SECONDS), "the connection notices the loss");
+            assertTrue(eventually(5000, () -> !nc.isConnectedOrConnecting()),
+                "the first reconnect attempt failed, the next one is a minute away");
+
+            CompletableFuture<Boolean> trackerNull =
+                es.submit(() -> subNull.drain(null)).get(5, TimeUnit.SECONDS);
+            CompletableFuture<Boolean> trackerNegative =
+                es.submit(() -> subNegative.drain(Duration.ofSeconds(-1))).get(5, TimeUnit.SECONDS);
+
+            assertNotNull(subNull.nextMessage(Duration.ofSeconds(1)));
+            assertNotNull(subNegative.nextMessage(Duration.ofSeconds(1)));
+            assertTrue(trackerNull.get(5, TimeUnit.SECONDS));
+            assertTrue(trackerNegative.get(5, TimeUnit.SECONDS));
+        }
+        finally {
+            es.shutdownNow();
+        }
+    }
+
+    // A subscription on a dispatcher has no queue of its own: its messages wait in the dispatcher's queue. Its drain
+    // hands every message already queued for it to its handler before it completes, and the subscription stays
+    // deliverable until then. Another subscription of the dispatcher is not drained: it keeps working, and its backlog,
+    // held in its handler, does not hold up the first one's drain.
+    private static void _testDispatcherSubDrainHandsOverItsQueuedMessages(boolean withExecutor) throws Exception {
+        CountDownLatch releaseA = new CountDownLatch(1);
+        CountDownLatch releaseB = new CountDownLatch(1);
+        Options.Builder builder = new Options.Builder().maxReconnects(0);
+        if (withExecutor) {
+            builder.useDispatcherWithExecutor();
+        }
+        try (NatsTestServer ts = new NatsTestServer(false);
+             Connection pub = Nats.connect(ts.getURI());
+             Connection subCon = Nats.connect(builder.server(ts.getURI()).build())) {
+            int countA = 20;
+            int countB = 10;
+            AtomicInteger handledA = new AtomicInteger();
+            AtomicInteger handledB = new AtomicInteger();
+            Dispatcher d = subCon.createDispatcher();
+            Subscription subA = d.subscribe("drain.a", m -> {
+                await(releaseA); // the messages of A wait behind the first one until the drain has started
+                sleep(5); // a slow handler
+                handledA.incrementAndGet();
+            });
+            Subscription subB = d.subscribe("drain.b", m -> {
+                await(releaseB); // B's backlog stays until A's drain completed
+                handledB.incrementAndGet();
+            });
+            subCon.flush(Duration.ofSeconds(2));
+
+            for (int i = 0; i < countA; i++) {
+                pub.publish("drain.a", null);
+            }
+            for (int i = 0; i < countB; i++) {
+                pub.publish("drain.b", null);
+            }
+            pub.flush(Duration.ofSeconds(2));
+            assertTrue(eventually(5000, () -> subCon.getStatistics().getInMsgs() == countA + countB),
+                "every message reaches subCon, received " + subCon.getStatistics().getInMsgs());
+
+            CompletableFuture<Boolean> trackerA = subA.drain(Duration.ofSeconds(10));
+            releaseA.countDown();
+
+            assertTrue(trackerA.get(15, TimeUnit.SECONDS), "the drain of A completes, while B's backlog waits");
+            assertEquals(countA, handledA.get(),
+                "every message queued for A reached its handler before the drain completed");
+            assertFalse(subA.isActive());
+            assertEquals(0, handledB.get(), "B's handler is still held");
+            assertTrue(subB.isActive());
+
+            releaseB.countDown();
+            assertTrue(eventually(5000, () -> handledB.get() == countB),
+                "B gets its backlog, handled " + handledB.get());
+            for (int i = 0; i < 5; i++) {
+                pub.publish("drain.b", null);
+            }
+            pub.flush(Duration.ofSeconds(2));
+            assertTrue(eventually(5000, () -> handledB.get() == countB + 5),
+                "B keeps working, handled " + handledB.get());
+            assertEquals(countA, handledA.get(), "A got no message twice and none after its drain");
+        }
+        finally {
+            releaseA.countDown();
+            releaseB.countDown();
+        }
+    }
+
+    @Test
+    public void testDispatcherSubDrainHandsOverItsQueuedMessages() throws Exception {
+        _testDispatcherSubDrainHandsOverItsQueuedMessages(false);
+    }
+
+    @Test
+    public void testDispatcherSubDrainHandsOverItsQueuedMessagesWithExecutor() throws Exception {
+        _testDispatcherSubDrainHandsOverItsQueuedMessages(true);
+    }
+
+    // A subscription on a dispatcher that drains stays with its dispatcher until its queued messages are handled. The
+    // connection reconnects meanwhile: the subscription is not subscribed again, as for a subscription without a
+    // dispatcher, so it gets no message published after the reconnect, and its drain completes with what it had.
+    @Test
+    public void testDispatcherSubThatDrainsIsNotSubscribedAgainOnReconnect() throws Exception {
+        ListenerForTesting listener = new ListenerForTesting();
+        CountDownLatch release = new CountDownLatch(1);
+        int port = NatsTestServer.nextPort();
+        NatsTestServer ts = new NatsTestServer(port, false);
+        try (Connection subCon = Nats.connect(new Options.Builder().server(ts.getURI())
+                 .maxReconnects(-1).reconnectWait(Duration.ofMillis(100))
+                 .connectionListener(listener).errorListener(listener).build())) {
+            int count = 3;
+            AtomicInteger handled = new AtomicInteger();
+            Dispatcher d = subCon.createDispatcher();
+            Subscription sub = d.subscribe("drain.work", m -> {
+                await(release); // the messages wait behind the first one until after the reconnect
+                handled.incrementAndGet();
+            });
+            Subscription marker = subCon.subscribe("drain.marker");
+            subCon.flush(Duration.ofSeconds(2));
+            try (Connection pub = Nats.connect(ts.getURI())) {
+                for (int i = 0; i < count; i++) {
+                    pub.publish("drain.work", null);
+                }
+                pub.flush(Duration.ofSeconds(2));
+            }
+            assertTrue(eventually(5000, () -> subCon.getStatistics().getInMsgs() == count),
+                "every message reaches subCon, received " + subCon.getStatistics().getInMsgs());
+
+            CompletableFuture<Boolean> tracker = sub.drain(Duration.ofSeconds(30)); // returns after the flush
+
+            listener.prepForStatusChange(Events.RESUBSCRIBED);
+            ts.shutdown(true);
+            ts = new NatsTestServer(port, false);
+            assertTrue(listener.waitForStatusChange(10, TimeUnit.SECONDS), "subCon reconnects");
+            subCon.flush(Duration.ofSeconds(2)); // the subscriptions sent again have reached the server
+
+            try (Connection pub = Nats.connect(ts.getURI())) {
+                for (int i = 0; i < 5; i++) {
+                    pub.publish("drain.work", null);
+                }
+                pub.publish("drain.marker", null); // after the others, so they have arrived if they come at all
+                pub.flush(Duration.ofSeconds(2));
+            }
+            assertNotNull(marker.nextMessage(Duration.ofSeconds(5)), "the subscription that does not drain is back");
+            release.countDown();
+
+            assertTrue(tracker.get(10, TimeUnit.SECONDS), "the drain completes");
+            assertEquals(count, handled.get(), "only the messages queued before the drain reach the handler");
+        }
+        finally {
+            release.countDown();
+            ts.close();
+        }
+    }
+
+    private static ConsumerInfo waitForNoAckPending(JetStreamManagement jsm, String stream, String durable) {
+        AtomicReference<ConsumerInfo> info = new AtomicReference<>();
+        eventually(5000, () -> {
+            info.set(consumerInfoOrNull(jsm, stream, durable));
+            return info.get() != null && info.get().getNumAckPending() == 0;
+        });
+        return info.get();
+    }
+
+    // The drain of a push JetStreamSubscription on a dispatcher goes the same way as for a core subscription: every
+    // message queued for it reaches the handler, which acknowledges it, and the consumer ends with no ack pending.
+    @Test
+    public void testJetStreamDispatcherSubDrainHandsOverItsQueuedMessages() throws Exception {
+        CountDownLatch release = new CountDownLatch(1);
+        try (NatsTestServer ts = new NatsTestServer(false, true);
+             Connection nc = Nats.connect(new Options.Builder().server(ts.getURI()).maxReconnects(0).build())) {
+            String stream = stream();
+            String subject = subject();
+            String durable = durable();
+            JetStreamManagement jsm = nc.jetStreamManagement();
+            JetStreamTestBase.createMemoryStream(jsm, stream, subject);
+
+            int count = 20;
+            AtomicInteger handled = new AtomicInteger();
+            Dispatcher d = nc.createDispatcher();
+            JetStreamSubscription sub = nc.jetStream().subscribe(subject, d, m -> {
+                await(release); // the first message holds the handler until the drain has started
+                sleep(5); // a slow handler
+                m.ack();
+                handled.incrementAndGet();
+            }, false, PushSubscribeOptions.builder().durable(durable)
+                .configuration(ConsumerConfiguration.builder().ackPolicy(AckPolicy.Explicit)
+                    .ackWait(Duration.ofSeconds(60)).maxAckPending(1000).build())
+                .build());
+            nc.flush(Duration.ofSeconds(2));
+
+            JetStream js = nc.jetStream();
+            for (int i = 0; i < count; i++) {
+                js.publish(subject, null);
+            }
+            assertTrue(eventually(5000, () -> d.getPendingMessageCount() == count - 1),
+                "one message in the handler and the others behind it, pending " + d.getPendingMessageCount());
+
+            CompletableFuture<Boolean> tracker = sub.drain(Duration.ofSeconds(10));
+            release.countDown();
+
+            assertTrue(tracker.get(15, TimeUnit.SECONDS), "the drain completes");
+            assertEquals(count, handled.get(), "every queued message reached the handler before the drain completed");
+            assertFalse(sub.isActive());
+
+            nc.flush(Duration.ofSeconds(2)); // the acks reach the server
+            ConsumerInfo info = waitForNoAckPending(jsm, stream, durable);
+            assertNotNull(info, "the consumer info is read");
+            assertEquals(0, info.getNumAckPending(), "every message is acknowledged, " + info);
+            assertEquals(count, info.getAckFloor().getStreamSequence(), "every message is acknowledged, " + info);
+        }
+        finally {
+            release.countDown();
+        }
+    }
+
+    // A dispatcher that hands its messages to the executor (Options.Builder.useDispatcherWithExecutor) has drained only
+    // when its handlers have returned, not when its own loop has handed the last message over. The drain of the
+    // connection waits for them, so every ack is sent before publishing stops and reaches the server before the close.
+    @Test
+    public void testConnectionDrainWaitsForTheHandlersOfADispatcherWithExecutor() throws Exception {
+        try (NatsTestServer ts = new NatsTestServer(false, true);
+             Connection nc = Nats.connect(ts.getURI());
+             Connection subCon = Nats.connect(new Options.Builder().server(ts.getURI()).maxReconnects(0)
+                 .useDispatcherWithExecutor().build())) {
+            String stream = stream();
+            String subject = subject();
+            String durable = durable();
+            JetStreamManagement jsm = nc.jetStreamManagement();
+            JetStreamTestBase.createMemoryStream(jsm, stream, subject);
+
+            int count = 50;
+            AtomicInteger acked = new AtomicInteger();
+            AtomicInteger ackRefused = new AtomicInteger();
+            Dispatcher d = subCon.createDispatcher();
+            JetStreamSubscription sub = subCon.jetStream().subscribe(subject, d, m -> {
+                sleep(300); // a slow handler, still running on the executor when the dispatcher's loop is done
+                try {
+                    m.ack();
+                    acked.incrementAndGet();
+                }
+                catch (IllegalStateException e) {
+                    ackRefused.incrementAndGet();
+                }
+            }, false, PushSubscribeOptions.builder().durable(durable)
+                .configuration(ConsumerConfiguration.builder().ackPolicy(AckPolicy.Explicit)
+                    .ackWait(Duration.ofSeconds(60)).maxAckPending(1000).build())
+                .build());
+            subCon.flush(Duration.ofSeconds(2));
+
+            JetStream js = nc.jetStream();
+            for (int i = 0; i < count; i++) {
+                js.publish(subject, null);
+            }
+            assertTrue(eventually(5000, () -> sub.getDeliveredCount() == count),
+                "every message is handed to the executor, delivered " + sub.getDeliveredCount());
+
+            CompletableFuture<Boolean> tracker = subCon.drain(Duration.ofSeconds(10));
+            assertTrue(tracker.get(15, TimeUnit.SECONDS), "the drain completes");
+            assertEquals(count, acked.get(), "every handler acknowledged its message before the drain completed");
+            assertEquals(0, ackRefused.get(), "no ack was refused");
+            assertSame(Connection.Status.CLOSED, subCon.getStatus());
+
+            ConsumerInfo info = waitForNoAckPending(jsm, stream, durable);
+            assertNotNull(info, "the consumer info is read");
+            assertEquals(0, info.getNumAckPending(), "every ack reached the server, " + info);
+            assertEquals(count, info.getAckFloor().getStreamSequence(), "every ack reached the server, " + info);
+        }
+    }
+
+    // The core form of testConnectionDrainWaitsForTheHandlersOfADispatcherWithExecutor, through Dispatcher.drain: the
+    // drain of a dispatcher that hands its messages to the executor completes when its handlers have returned.
+    @Test
+    public void testDispatcherDrainWaitsForItsHandlersOnTheExecutor() throws Exception {
+        try (NatsTestServer ts = new NatsTestServer(false);
+             Connection pub = Nats.connect(ts.getURI());
+             Connection subCon = Nats.connect(new Options.Builder().server(ts.getURI()).maxReconnects(0)
+                 .useDispatcherWithExecutor().build())) {
+            int count = 20;
+            AtomicInteger handled = new AtomicInteger();
+            Dispatcher d = subCon.createDispatcher(m -> {
+                sleep(300); // a slow handler, still running on the executor when the dispatcher's loop is done
+                handled.incrementAndGet();
+            });
+            d.subscribe("drain.work");
+            subCon.flush(Duration.ofSeconds(2));
+
+            for (int i = 0; i < count; i++) {
+                pub.publish("drain.work", null);
+            }
+            pub.flush(Duration.ofSeconds(2));
+            assertTrue(eventually(5000, () -> subCon.getStatistics().getInMsgs() == count),
+                "every message reaches subCon, received " + subCon.getStatistics().getInMsgs());
+
+            CompletableFuture<Boolean> tracker = d.drain(Duration.ofSeconds(10));
+            assertTrue(tracker.get(15, TimeUnit.SECONDS), "the drain completes");
+            assertEquals(count, handled.get(), "every handler returned before the drain completed");
+            assertFalse(d.isActive());
+        }
+    }
+
+    // A handler on the executor counts its message down whatever happens after it returns. Here the invalidate at the
+    // subscription's unsubscribe limit throws once; the dispatcher still drains.
+    @Test
+    public void testDispatcherWithExecutorDrainsWhenTheWorkAfterAHandlerThrows() throws Exception {
+        AtomicBoolean throwOnce = new AtomicBoolean(true);
+        try (NatsTestServer ts = new NatsTestServer(false);
+             Connection pub = Nats.connect(ts.getURI())) {
+            NatsConnection nc = new NatsConnection(new Options.Builder().server(ts.getURI())
+                .useDispatcherWithExecutor().build()) {
+                @Override
+                protected void invalidate(NatsSubscription sub) {
+                    if (throwOnce.getAndSet(false)) {
+                        throw new IllegalStateException("the invalidate of the test fails once");
+                    }
+                    super.invalidate(sub);
+                }
+            };
+            try {
+                nc.connect(false);
+                AtomicInteger handled = new AtomicInteger();
+                Dispatcher d = nc.createDispatcher();
+                Subscription sub = d.subscribe("drain.work", m -> handled.incrementAndGet());
+                d.unsubscribe(sub, 1); // after the handler of the first message, the invalidate at the limit throws
+                nc.flush(Duration.ofSeconds(2));
+                pub.publish("drain.work", null);
+                pub.flush(Duration.ofSeconds(2));
+                assertTrue(eventually(5000, () -> handled.get() == 1 && !throwOnce.get()),
+                    "the handler ran, and the invalidate after it threw");
+
+                CompletableFuture<Boolean> tracker = d.drain(Duration.ofSeconds(2));
+                assertTrue(tracker.get(5, TimeUnit.SECONDS), "the dispatcher drains");
+            }
+            finally {
+                nc.close();
+            }
+        }
+    }
+
+    // A drain that waits for its handler longer than the heartbeat alarm period of a JetStream subscription: no message
+    // or heartbeat comes after the UNSUB of the drain, but the alarm does not fire, and an ordered consumer is not
+    // subscribed again, on a new consumer that the drain would leave behind.
+    @Test
+    public void testOrderedConsumerIsNotSubscribedAgainDuringItsDrain() throws Exception {
+        AtomicInteger alarms = new AtomicInteger();
+        ErrorListener el = new ErrorListener() {
+            @Override
+            public void heartbeatAlarm(Connection conn, JetStreamSubscription sub, long lastStreamSequence,
+                                       long lastConsumerSequence) {
+                alarms.incrementAndGet();
+            }
+        };
+        CountDownLatch release = new CountDownLatch(1);
+        try (NatsTestServer ts = new NatsTestServer(false, true);
+             Connection nc = Nats.connect(new Options.Builder().server(ts.getURI()).errorListener(el).build())) {
+            String stream = stream();
+            String subject = subject();
+            JetStreamManagement jsm = nc.jetStreamManagement();
+            JetStreamTestBase.createMemoryStream(jsm, stream, subject);
+            JetStream js = nc.jetStream();
+            int count = 10;
+            for (int i = 0; i < count; i++) {
+                js.publish(subject, null);
+            }
+
+            AtomicInteger handled = new AtomicInteger();
+            Set<String> sids = ConcurrentHashMap.newKeySet();
+            Dispatcher d = nc.createDispatcher();
+            JetStreamSubscription sub = js.subscribe(subject, d, m -> {
+                await(release); // the first message holds the handler, and the others wait behind it
+                sids.add(m.getSID());
+                handled.incrementAndGet();
+            }, false, PushSubscribeOptions.builder().ordered(true)
+                .configuration(ConsumerConfiguration.builder().idleHeartbeat(Duration.ofMillis(200)).build())
+                .build());
+            String sid = ((NatsSubscription) sub).getSID();
+            assertTrue(eventually(5000, () -> d.getPendingMessageCount() == count - 1),
+                "one message in the handler and the others behind it, pending " + d.getPendingMessageCount());
+
+            CompletableFuture<Boolean> tracker = sub.drain(Duration.ofSeconds(20));
+            sleep(2000); // longer than the alarm period, 3 heartbeats of 200 ms, without a message after the UNSUB
+            release.countDown();
+
+            assertTrue(tracker.get(15, TimeUnit.SECONDS), "the drain completes");
+            assertEquals(count, handled.get(), "every message reaches the handler");
+            assertEquals(Collections.singleton(sid), sids, "every message comes from the subscription that drained");
+            assertEquals(0, alarms.get(), "no heartbeat alarm during the drain");
+            nc.flush(Duration.ofSeconds(2));
+            for (ConsumerInfo ci : jsm.getConsumers(stream)) {
+                assertFalse(ci.isPushBound(), "no consumer is left subscribed after the drain, " + ci);
+            }
+        }
+        finally {
+            release.countDown();
         }
     }
 }

@@ -1409,8 +1409,10 @@ class NatsConnection implements Connection {
         CharSequence sid = sub.getSID();
         subscribers.remove(sid);
 
-        if (sub.getNatsDispatcher() != null) {
-            sub.getNatsDispatcher().remove(sub);
+        // read once: another thread can invalidate the subscription, which nulls its dispatcher, between two reads
+        NatsDispatcher d = sub.getNatsDispatcher();
+        if (d != null) {
+            d.remove(sub);
         }
     }
 
@@ -2306,6 +2308,11 @@ class NatsConnection implements Connection {
                     c.markNotSlow();
                     // beforeQueueProcessor returns true if the message is allowed to be queued
                     if (sub.getBeforeQueueProcessor().apply(msg)) {
+                        if (d != null) {
+                            // counted before the push, so the dispatcher cannot count it down first: the drain of the
+                            // subscription waits for it (NatsSubscription.isDrained)
+                            sub.incrementDispatcherPending();
+                        }
                         q.push(msg);
                     }
                     break;
@@ -2978,7 +2985,7 @@ class NatsConnection implements Connection {
 
     // The budget of a drain in nanoseconds, -1 when it has no limit: a timeout that is null, zero or negative, and one
     // too long to count in nanoseconds, which is over 292 years
-    private static long drainBudgetNanos(@Nullable Duration timeout) {
+    static long drainBudgetNanos(@Nullable Duration timeout) {
         if (timeout == null || timeout.isZero() || timeout.isNegative()) {
             return -1;
         }
@@ -2991,7 +2998,7 @@ class NatsConnection implements Connection {
     }
 
     // The time left of a drain's budget, Long.MAX_VALUE when the drain has no limit (budgetNanos -1), 0 when it is spent
-    private static long drainTimeLeftNanos(long startNanos, long budgetNanos) {
+    static long drainTimeLeftNanos(long startNanos, long budgetNanos) {
         if (budgetNanos < 0) {
             return Long.MAX_VALUE;
         }

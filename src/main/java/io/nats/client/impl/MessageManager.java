@@ -146,6 +146,13 @@ abstract class MessageManager {
                 hbTask.shutdown();
             }
 
+            // no alarm for a subscription that is draining: nothing comes after the UNSUB of its drain, which
+            // shut the timer down (NatsJetStreamSubscription.markDraining), and the timer is not started again
+            if (sub != null && sub.isDraining()) {
+                heartbeatTaskRef.set(null);
+                return;
+            }
+
             // set the ref with a new ScheduledTask
             // reminder that ScheduledTask schedules itself, which is why we pass the executor
             heartbeatTaskRef.set(
