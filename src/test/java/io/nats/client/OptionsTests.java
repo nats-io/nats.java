@@ -1797,6 +1797,76 @@ public class OptionsTests {
     }
 
     @Test
+    public void testReconnectToServerHandler() {
+        ReconnectToServerHandler handler = context -> null;
+        Options o = new Options.Builder().reconnectToServerHandler(handler).build();
+        assertSame(handler, o.getReconnectToServerHandler());
+        assertSame(handler, new Options.Builder(o).build().getReconnectToServerHandler());
+        assertNull(new Options.Builder().build().getReconnectToServerHandler());
+
+        // the property loads a handler class, with or without the prefix
+        assertEquals("io.nats.client.reconnect.to.server.handler.class", Options.PROP_RECONNECT_TO_SERVER_HANDLER_CLASS);
+        for (String key : new String[]{Options.PROP_RECONNECT_TO_SERVER_HANDLER_CLASS, "reconnect.to.server.handler.class"}) {
+            Properties props = new Properties();
+            props.setProperty(key, "io.nats.client.utils.CoverageReconnectToServerHandler");
+            o = new Options.Builder(props).build();
+            assertInstanceOf(io.nats.client.utils.CoverageReconnectToServerHandler.class, o.getReconnectToServerHandler());
+        }
+
+        Properties badProps = new Properties();
+        badProps.setProperty(Options.PROP_RECONNECT_TO_SERVER_HANDLER_CLASS, "does.not.Exist");
+        assertThrows(IllegalArgumentException.class, () -> new Options.Builder(badProps).build());
+    }
+
+    /** a subclass of the client's pool, public with a public no-arg constructor so that a property can name it */
+    public static class CoverageNatsServerPool extends NatsServerPool {
+    }
+
+    @Test
+    public void testAReconnectToServerHandlerNeedsANatsServerPool() {
+        ReconnectToServerHandler handler = context -> null;
+        String handlerClass = "io.nats.client.utils.CoverageReconnectToServerHandler";
+        String otherPool = "io.nats.client.utils.CoverageServerPool";
+
+        // refused with any other pool, set by the builder, by the properties, or one each way
+        IllegalStateException e = assertThrows(IllegalStateException.class, () -> new Options.Builder()
+            .reconnectToServerHandler(handler).serverPool(new CoverageServerPool()).build());
+        assertEquals("A reconnect-to-server handler needs a server pool that is a NatsServerPool, and " + otherPool
+            + " is not. Extend NatsServerPool, or remove the handler and pick the servers in the pool itself.",
+            e.getMessage());
+
+        Properties both = new Properties();
+        both.setProperty(Options.PROP_RECONNECT_TO_SERVER_HANDLER_CLASS, handlerClass);
+        both.setProperty(Options.PROP_SERVERS_POOL_IMPLEMENTATION_CLASS, otherPool);
+        assertThrows(IllegalStateException.class, () -> new Options.Builder(both).build());
+
+        Properties poolOnly = new Properties();
+        poolOnly.setProperty(Options.PROP_SERVERS_POOL_IMPLEMENTATION_CLASS_PREFERRED, otherPool);
+        assertThrows(IllegalStateException.class, () -> new Options.Builder(poolOnly).reconnectToServerHandler(handler).build());
+
+        Properties handlerOnly = new Properties();
+        handlerOnly.setProperty(Options.PROP_RECONNECT_TO_SERVER_HANDLER_CLASS, handlerClass);
+        assertThrows(IllegalStateException.class, () -> new Options.Builder(handlerOnly)
+            .serverPool(new CoverageServerPool()).build());
+
+        // accepted with a NatsServerPool and with a subclass of it, by the builder and by the property
+        for (NatsServerPool pool : new NatsServerPool[]{new NatsServerPool(), new CoverageNatsServerPool()}) {
+            Options o = new Options.Builder().reconnectToServerHandler(handler).serverPool(pool).build();
+            assertSame(pool, o.getServerPool());
+            assertSame(handler, o.getReconnectToServerHandler());
+            assertSame(pool, new Options.Builder(o).build().getServerPool());
+
+            both.setProperty(Options.PROP_SERVERS_POOL_IMPLEMENTATION_CLASS, pool.getClass().getName());
+            o = new Options.Builder(both).build();
+            assertEquals(pool.getClass(), o.getServerPool().getClass());
+            assertEquals(handlerClass, o.getReconnectToServerHandler().getClass().getName());
+        }
+
+        // any pool is fine without a handler
+        assertNotNull(new Options.Builder().serverPool(new CoverageServerPool()).build());
+    }
+
+    @Test
     public void testInboxPrefixCoverage() {
         Options o = new Options.Builder().inboxPrefix("foo").build();
         assertEquals("foo.", o.getInboxPrefix());

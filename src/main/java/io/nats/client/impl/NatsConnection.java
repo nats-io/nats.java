@@ -837,7 +837,13 @@ class NatsConnection implements Connection {
         // supplied
         Map<NatsUri, Long> notDialed = new HashMap<>();
         long usableCount = 0;
+        int attempt = 0; // the calls of the reconnect-to-server handler, see ReconnectContext.getAttempt
+        int picks = 0; // the servers the reconnect-to-server handler picked, see waitBeforePick
+        boolean askHandler = true; // false right after a server the handler picked is not dialed
         while (true) {
+            // the server the reconnect-to-server handler picks; null when there is none, and the pool hands one out
+            ServerPick pick = askHandler ? pickServer(++attempt) : null;
+            askHandler = true;
             NatsUri cur;
             String rejection;
             String skip;
@@ -845,7 +851,7 @@ class NatsConnection implements Connection {
             // dialed does not join the round or start a wait. The pool is read for TLS after any wait, below
             serverLock.lock();
             try {
-                cur = serverPool.nextServer();
+                cur = pick == null ? serverPool.nextServer() : pick.server;
                 if (cur == null) {
                     return;
                 }
@@ -856,12 +862,22 @@ class NatsConnection implements Connection {
                 serverLock.unlock();
             }
             if (rejection != null || skip != null) {
-                if (!notDialed(cur, rejection, skip, notDialed, usableCount)) {
+                if (pick != null) {
+                    // reported each time it is picked, and the client chooses the next server, so that a handler that
+                    // keeps picking it does not hold the reconnect up
+                    reportNotDialed(cur, rejection, skip);
+                    askHandler = false;
+                }
+                else if (!notDialed(cur, rejection, skip, notDialed, usableCount)) {
                     return;
                 }
                 continue; // before first is set and before the delay: a server that is not dialed is not an attempt
             }
-            if (round.isEmpty()) {
+            if (pick != null) {
+                waitBeforePick(pick.delay, picks++);
+                throwIfInterrupted();
+            }
+            else if (round.isEmpty()) {
                 if (options.reconnectDelayBehavior() == Options.ReconnectDelayBehavior.BeforeAllRounds) {
                     invokeReconnectDelayHandler(0);
                     throwIfInterrupted();
@@ -875,12 +891,15 @@ class NatsConnection implements Connection {
                 invokeReconnectDelayHandler(++totalRounds);
                 throwIfInterrupted();
             }
-            round.add(cur);
+            if (pick == null) {
+                round.add(cur); // a pick takes no part in the rounds over the pool
+            }
 
             // The last check before the dial, after any wait: the pool is read for TLS here, and the checks are made
             // again against the TLS now in use. A server the checks before the wait let through has
             // joined the round already, even when this read turns TLS on and makes it rejected or skipped; a change to
-            // the pool's list after this read is seen at the next attempt
+            // the pool's list after this read is seen at the next attempt. A server the handler picked is not looked
+            // for in the pool again: it is dialed even when the pool no longer lists it
             serverLock.lock();
             try {
                 turnTlsOnFromPool(cur);
@@ -891,7 +910,11 @@ class NatsConnection implements Connection {
                 serverLock.unlock();
             }
             if (rejection != null || skip != null) {
-                if (!notDialed(cur, rejection, skip, notDialed, usableCount)) {
+                if (pick != null) {
+                    reportNotDialed(cur, rejection, skip); // see above
+                    askHandler = false;
+                }
+                else if (!notDialed(cur, rejection, skip, notDialed, usableCount)) {
                     return;
                 }
                 continue;
@@ -1067,16 +1090,117 @@ class NatsConnection implements Connection {
                               Map<NatsUri, Long> notDialed, long usableCount) {
         Long usableAtLast = notDialed.put(nuri, usableCount);
         if (usableAtLast == null) {
-            if (rejection != null) {
-                rejectServer(nuri, rejection);
-            }
-            else if (skip != null) {
-                String hostPort = nuri.getUri().getHost() + ":" + nuri.getPort();
-                makeCallback(() -> options.getErrorListener().discoveredServerSkipped(this, hostPort, skip));
-            }
+            reportNotDialed(nuri, rejection, skip);
             return true;
         }
         return usableAtLast != usableCount;
+    }
+
+    // Reports a server that is not dialed: one rejected, which the pool is told to drop, or one skipped
+    private void reportNotDialed(NatsUri nuri, @Nullable String rejection, @Nullable String skip) {
+        if (rejection != null) {
+            rejectServer(nuri, rejection);
+        }
+        else if (skip != null) {
+            String hostPort = nuri.getUri().getHost() + ":" + nuri.getPort();
+            makeCallback(() -> options.getErrorListener().discoveredServerSkipped(this, hostPort, skip));
+        }
+    }
+
+    // What the reconnect-to-server handler is given for one call
+    private static final class HandlerContext implements ReconnectContext {
+        private final Connection connection;
+        private final int attempt;
+        private final List<PoolServer> servers;
+        private final ServerInfo serverInfo;
+
+        HandlerContext(Connection connection, int attempt, List<PoolServer> servers, ServerInfo serverInfo) {
+            this.connection = connection;
+            this.attempt = attempt;
+            this.servers = servers;
+            this.serverInfo = serverInfo;
+        }
+
+        @Override
+        public @NonNull Connection getConnection() {
+            return connection;
+        }
+
+        @Override
+        public int getAttempt() {
+            return attempt;
+        }
+
+        @Override
+        public @NonNull List<@NonNull PoolServer> getServers() {
+            return servers;
+        }
+
+        @Override
+        public @NonNull ServerInfo getServerInfo() {
+            return serverInfo;
+        }
+    }
+
+    // A server the reconnect-to-server handler picked, as the pool holds it, and the wait it asked for
+    private static final class ServerPick {
+        final NatsUri server;
+        final Duration delay; // null: the client's own wait, see waitBeforePick
+
+        ServerPick(NatsUri server, @Nullable Duration delay) {
+            this.server = server;
+            this.delay = delay;
+        }
+    }
+
+    // Asks the reconnect-to-server handler for the server of the next attempt. Null when there is no handler, when the
+    // connection is closing or closed, when the pool has no server left, which ends the reconnect as it does without a
+    // handler, and when the client chooses: the handler returned null, threw an exception, or picked a server not in
+    // the pool, the last two reported. An Error is not caught, as from a ReconnectDelayHandler. The pick is matched to
+    // the pool by url, and the pool's own server is dialed, with the name and the user info it inherited
+    private @Nullable ServerPick pickServer(int attempt) {
+        ReconnectToServerHandler handler = options.getReconnectToServerHandler();
+        if (handler == null || isClosing() || isClosed()) {
+            return null; // closed during the attempt before: the loop ends without asking the handler again
+        }
+        NatsServerPool pool = (NatsServerPool) serverPool; // the options refuse a handler with any other pool
+        List<PoolServer> servers = pool.poolServers();
+        if (servers.isEmpty()) {
+            return null;
+        }
+        try {
+            ServerSelection selection =
+                handler.selectServer(new HandlerContext(this, attempt, servers, serverInfo.get()));
+            if (selection == null) {
+                return null;
+            }
+            // a PoolServer the application made is application code too, so its url is read here
+            String url = selection.getServer().getUrl();
+            NatsUri server = pool.findServer(url);
+            if (server == null) {
+                processException(new IllegalArgumentException("The server the reconnect-to-server handler picked is"
+                    + " not in the pool: " + NatsUri.redactUrl(url) + ". The client chooses the server instead."));
+                return null;
+            }
+            return new ServerPick(server, selection.getDelay());
+        }
+        catch (Exception e) {
+            processException(e);
+            return null;
+        }
+    }
+
+    // The wait before a server the reconnect-to-server handler picked: the delay the handler gave, or without one the
+    // client's own, counted in picks as the wait between rounds is counted in rounds. There is none before the first
+    // pick unless the delay behavior asks for one, and before each later pick the client waits what
+    // invokeReconnectDelayHandler gives for the count of picks before it
+    private void waitBeforePick(@Nullable Duration delay, int picksBefore) {
+        if (delay != null) {
+            waitToReconnect(waitNanos(delay));
+        }
+        else if (picksBefore > 0 || options.reconnectDelayBehavior() == Options.ReconnectDelayBehavior.BeforeAllRounds) {
+            invokeReconnectDelayHandler(picksBefore);
+        }
     }
 
     // Whether the connection uses TLS: with the context of the options, or since a url from the pool turned it on
@@ -3371,10 +3495,26 @@ class NatsConnection implements Connection {
         else {
             Duration waitTime = handler.getWaitTime(totalRounds);
             if (waitTime != null) {
-                currentWaitNanos = waitTime.toNanos();
+                currentWaitNanos = waitNanos(waitTime);
             }
         }
+        waitToReconnect(currentWaitNanos);
+    }
 
+    // A wait a handler gave, in nanoseconds: one too long to count in them, about 292 years or more, is the longest
+    // there is, rather than an ArithmeticException on the thread that reconnects
+    private static long waitNanos(Duration wait) {
+        try {
+            return wait.toNanos();
+        }
+        catch (ArithmeticException e) {
+            return Long.MAX_VALUE;
+        }
+    }
+
+    // Waits before the next attempt of a reconnect. Closing the connection ends the wait, and a forceReconnect call cuts
+    // it short
+    private void waitToReconnect(long currentWaitNanos) {
         // a forceReconnect call made during the run completed the waiter already, or completes it during the wait
         CompletableFuture<Boolean> waiter = this.reconnectWaiter;
         long start = NatsSystemClock.nanoTime();

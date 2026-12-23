@@ -157,6 +157,7 @@ public interface ErrorListener {
      * since a plain websocket is never upgraded to TLS, or an opentls:// url when the connection has no SSL context,
      * since a url from the pool never creates the trust-all context. The connection goes on to the next
      * server, and the pool is told through ServerPool.serverRejected so it stops supplying the server.
+     * Also called when a {@link ReconnectToServerHandler} picks such a server; the client then chooses the next one.
      *
      * @param conn The connection that rejected the server
      * @param server The server that was rejected, as a url
@@ -182,7 +183,7 @@ public interface ErrorListener {
      * as well; see
      * {@link ServerPool#acceptDiscoveredUrls(java.util.List, io.nats.client.support.NatsUri)}. The server is not
      * dialed and stays in the pool; the entry is then its {@code host:port}. Called the first time the pool hands it
-     * out in a connect or a reconnect.</p>
+     * out in a connect or a reconnect, and each time a {@link ReconnectToServerHandler} picks it.</p>
      *
      * @param conn The connection that received the INFO
      * @param entry The entry as the server sent it. The client did not accept it as a server, so escape it before

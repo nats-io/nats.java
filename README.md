@@ -233,6 +233,10 @@ What you may notice:
 7. A connect with reconnect on connect runs its reconnect on the calling thread, as before. The wait between its rounds no longer ignores an interrupt: an interrupt during the wait ends the connect with `InterruptedException`, as one during a name lookup already did. A connect that ends with `InterruptedException` now closes the connection it was making, which releases its executors; before, that connection was left open.
 8. A `Connection` implemented outside the client, such as a mock, gets a default `forceReconnectAsync()` that calls its `forceReconnect()` on the calling thread and returns a future completed with the outcome.
 
+### Version 2.28.0 A reconnect-to-server handler picks the server of each reconnect attempt
+
+Starting with 2.28.0, a `ReconnectToServerHandler`, set with `Options.Builder.reconnectToServerHandler()` or the property `reconnect.to.server.handler.class`, picks the server of each reconnect attempt and the wait before it, for example to try a primary server a few times before any other. Without a handler nothing changes. Options with a handler and a `ServerPool` that is not a `NatsServerPool` or a subclass of it are refused when they are built. See [Clusters & Reconnecting](#clusters--reconnecting).
+
 ### Version 2.27.1 A tls or wss url from a server pool turns TLS on
 
 Starting with 2.27.1, a `tls://` or `wss://` url that a custom `ServerPool` hands out turns TLS on for the connection. Before, when the options had no SSLContext, such a url was dialed in plaintext, credentials included. Now, when the pool hands out a `tls` or `wss` url, or holds one in `getServerList()`, the connection uses TLS with `SSLContext.getDefault()`, certificate verification on, for that attempt and every later one, to every server. Nothing turns it off. A connection whose options have an SSLContext keeps it for every server, as before.
@@ -621,6 +625,36 @@ nc.forceReconnect(); // optional: move to the new servers now, and wait until re
 * A pool set in the options is shared by every connection made from them, so the servers are replaced for all of them. Give a list with a `tls://` or `wss://` url to each of those connections: TLS and the hosts whose names are trusted belong to the connection, and one that is not given the list can skip those servers and close. A connection made from the options later initializes the pool again, which adds the servers of the options back to a `NatsServerPool`.
 * A call that throws changes nothing.
 
+To pick the server of each reconnect attempt yourself, and the wait before it, set a `ReconnectToServerHandler`, for example to try a primary server a few times before any other.
+It is given a `ReconnectContext` and returns a `ServerSelection`, or null to let the client choose. This one makes the first three attempts of a reconnect at the primary, then leaves the choice among all servers to the client:
+
+```Java
+ReconnectToServerHandler primaryFirst = context -> {
+    if (context.getAttempt() <= 3) {
+        for (PoolServer server : context.getServers()) {
+            if (server.getUrl().contains("primary")) {
+                return ServerSelection.of(server); // after the client's own wait
+            }
+        }
+    }
+    return null;                                   // the client chooses
+};
+Options o = new Options.Builder()
+    .servers(new String[]{"nats://primary:4222", "nats://standby:4222"})
+    .reconnectToServerHandler(primaryFirst)
+    .build();
+```
+
+* The handler is called before each reconnect attempt, the first included, and before each attempt of a first connect that goes on as a reconnect (`connectReconnectOnConnect`), not during the first connect. It runs on the thread that reconnects, so it must not block.
+* `getAttempt()` is 1 on the first call of a reconnect, one more on each later call, and 1 again with the next reconnect. `getConnection()` tells apart the connections made from the same options, which share the handler. `getServerInfo()` is the last INFO the client received, which can come from a server it then failed to connect to, or `ServerInfo.EMPTY_INFO` before any.
+* Each `PoolServer` of `getServers()` has its url, credentials included, its count of failed attempts toward `maxReconnects`, which a connect to that server resets and a new reconnect does not, and whether it was discovered; its `toString()` hides the credentials. A discovered server has the address its cluster advertises, so a match by name can miss it. A server that has had every attempt `maxReconnects` allows has left the pool, and with no server left the connection closes without calling the handler.
+* `ServerSelection.of(server)` waits as the client does, counted in picks: no wait before the first pick of a reconnect, unless `reconnectDelayBehavior(BeforeAllRounds)` asks for one, and before each later pick `reconnectWait` plus jitter, or `ReconnectDelayHandler.getWaitTime(n)` with n the picks before it. `ServerSelection.of(server, delay)` waits that delay, and `Duration.ZERO` dials at once. Closing the connection ends a wait, and a `forceReconnect()` call cuts it short.
+* When the handler throws an exception, or picks a server that is not in the pool, matched by its url, the client chooses, and reports it through `ErrorListener.exceptionOccurred`. An `Error` is not caught, as with a `ReconnectDelayHandler`.
+* A server picked is checked as one the pool hands out is: a `tls://` or `wss://` url turns TLS on, a `ws://` server is rejected once the connection uses TLS, and a server learned without TLS whose name cannot be trusted is skipped. One the client does not dial is reported through `ErrorListener.serverRejected` or `discoveredServerSkipped`, each time it is picked, and the client chooses the next server.
+* A pick is an attempt like any other: a failed one counts toward `maxReconnects`. Picks take no part in the client's rounds over the pool.
+* A server the handler picked is dialed after the wait even when `setServers()` removed it from the pool during the wait.
+* The handler works with the pool the client creates, and with a `NatsServerPool` or a subclass of it set in the options. Options with a handler and any other `ServerPool` are refused when they are built.
+
 ## Connection Options
 
 Connection options are configured using the `Options` class. There is a Builder that uses a fluent interface.
@@ -714,6 +748,7 @@ assertEquals(8000, o.getMaxMessagesInOutgoingQueue());
 | inbox.prefix                      | Property used to set the inbox prefix                                                |
 | ignore.discovered.servers         | Preferred property used to set whether to ignore discovered servers when connecting. |
 | servers.pool.implementation.class | Preferred property used to set class name for ServerPool implementation.             |
+| reconnect.to.server.handler.class | Property used to set class name for the ReconnectToServerHandler implementation      |
 | dispatcher.factory.class          | Property used to set class name for the Dispatcher Factory                           |
 | ssl.context.factory.class         | Property used to set class name for the SSLContextFactory                            |
 | keyStore                          | Property for the keystore path used to create an SSLContext                          |
