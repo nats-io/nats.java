@@ -90,8 +90,8 @@ class NatsConnection implements Connection {
     private volatile boolean tlsRequired;
     private volatile SSLContext tlsContext;
     // held while a server is taken from the pool, while TLS is turned on from the pool and while the checks made before
-    // a server is dialed read the pool and the TLS state, so that what is done together reads one state. Never held
-    // during a lookup, a dial or a wait
+    // a server is dialed read the pool and the TLS state, so that what is done together reads one state, and while
+    // setServers replaces the servers and turns TLS on for them. Never held during a lookup, a dial or a wait
     private final ReentrantLock serverLock;
     // the SSL context of the attempt in progress, or of the attempt that made the connection in use: null when it
     // does not use TLS. Set in tryToConnect once the reader and writer of the connection before have stopped, so it
@@ -100,8 +100,11 @@ class NatsConnection implements Connection {
     // the servers learned without TLS through the server pool of this connection, shared with every connection that
     // uses the same pool, see LearnedWithoutTls
     private final LearnedWithoutTls learnedWithoutTls;
-    // the hosts of the servers in the options, lower case: a server under one of them is not skipped, see skipReason
-    private final Set<String> configuredHosts;
+    // the hosts of the servers in the options, lower case
+    private final Set<String> optionHosts;
+    // the hosts of the servers the user gave: those of the options, and those of the list setServers last gave, lower
+    // case. A server under one of them is not skipped, see skipReason
+    private volatile Set<String> configuredHosts;
 
     /**
      * The servers learned from the connect_urls of an INFO that arrived without TLS, and not named since by an INFO
@@ -341,10 +344,12 @@ class NatsConnection implements Connection {
         tlsContext = options.getSslContext();
         tlsRequired = tlsContext != null;
         serverLock = new ReentrantLock();
-        configuredHosts = new HashSet<>();
+        Set<String> hosts = new HashSet<>();
         for (NatsUri nuri : options.getNatsServerUris()) {
-            configuredHosts.add(nuri.getHost().toLowerCase());
+            hosts.add(nuri.getHost().toLowerCase());
         }
+        optionHosts = Collections.unmodifiableSet(hosts);
+        configuredHosts = optionHosts;
 
         serverPool = options.getServerPool() == null ? new NatsServerPool() : options.getServerPool();
         serverPool.initialize(options);
@@ -447,10 +452,10 @@ class NatsConnection implements Connection {
 
             // let server pool resolve hostnames, then loop through resolved
             List<NatsUri> resolvedList;
-            SSLContext tls = null;
             try {
-                // TLS is read when the server is dialed, before its name is looked up
-                tls = tlsContextForAttempt();
+                // an attempt that cannot have the SSL context it requires fails before the name is looked up; the
+                // context it dials with is read at the dial, see tryToConnect
+                tlsContextForAttempt();
                 resolvedList = resolveHostBounded(cur);
             }
             catch (IOException e) {
@@ -480,7 +485,7 @@ class NatsConnection implements Connection {
                 updateStatus(Status.CONNECTING, resolved, cur);
 
                 timeTraceLogger.trace("trying to connect to %s", cur.toRedactedString());
-                tryToConnect(cur, resolved, attemptStart, tls);
+                tryToConnect(cur, resolved, attemptStart);
 
                 if (isConnected()) {
                     serverPool.connectSucceeded(cur);
@@ -750,9 +755,8 @@ class NatsConnection implements Connection {
             // let server list provider resolve hostnames
             // then loop through resolved
             List<NatsUri> resolvedList;
-            SSLContext tls = null;
             try {
-                tls = tlsContextForAttempt();
+                tlsContextForAttempt(); // see connectImpl
                 resolvedList = resolveHostBounded(cur);
             }
             catch (IOException e) {
@@ -777,7 +781,7 @@ class NatsConnection implements Connection {
                 updateStatus(Status.RECONNECTING, resolved, cur);
 
                 timeTraceLogger.trace("reconnecting to server %s", cur.toRedactedString());
-                tryToConnect(cur, resolved, attemptStart, tls);
+                tryToConnect(cur, resolved, attemptStart);
 
                 if (isConnected()) {
                     serverPool.connectSucceeded(cur);
@@ -849,10 +853,10 @@ class NatsConnection implements Connection {
     // server is a plain websocket that is never upgraded to TLS, so once the connection uses TLS it would be reached
     // without it. An opentls:// url does not create the trust-all context, since a url that arrives at runtime must
     // not turn certificate verification off: without a context it cannot be dialed, and with one it is dialed with
-    // it. Both connect loops ask this when the pool hands a server out, before anything is sent to it, and a reconnect
-    // asks again after any wait, before it is dialed. The bootstrap list cannot hold such a server, since the options
-    // are built with a context or without a ws:// server, and a connect_urls entry never brings a scheme of its own
-    // (handleInfo), so one comes from a custom ServerPool.
+    // it. Both connect loops ask this when the pool hands a server out, before anything is sent to it, a reconnect
+    // again after any wait, and tryToConnect at the dial. The bootstrap list cannot hold such a server, since the
+    // options are built with a context or without a ws:// server, and a connect_urls entry never brings a scheme of
+    // its own (handleInfo), so one comes from a custom ServerPool, or was handed out before setServers turned TLS on.
     protected String rejectionReason(NatsUri nuri) {
         String scheme = nuri.getScheme();
         if (WEBSOCKET_PROTOCOL.equals(scheme) && isTlsOn()) {
@@ -961,17 +965,24 @@ class NatsConnection implements Connection {
         catch (RuntimeException e) {
             // turns nothing on
         }
-        if (on && tlsContext == null) {
-            if (!tlsRequired) {
-                tlsRequired = true;
-                timeTraceLogger.trace("a tls:// or wss:// url of the server pool turned TLS on");
-            }
-            try {
-                tlsContext = defaultSslContext();
-            }
-            catch (NoSuchAlgorithmException e) {
-                // TLS stays required: the attempt fails when the server is dialed, see tlsContextForAttempt
-            }
+        if (on) {
+            turnTlsOn();
+        }
+    }
+
+    // Turns TLS on for good, with the default context, when the connection does not use TLS yet: for a url of the
+    // pool, see turnTlsOnFromPool, or of the list setServers gives. Called under serverLock
+    private void turnTlsOn() {
+        if (isTlsOn()) {
+            return;
+        }
+        tlsRequired = true;
+        timeTraceLogger.trace("a tls:// or wss:// url turned TLS on");
+        try {
+            tlsContext = defaultSslContext();
+        }
+        catch (NoSuchAlgorithmException e) {
+            // TLS stays required: the attempt fails when the server is dialed, see tlsContextForAttempt
         }
     }
 
@@ -1032,8 +1043,7 @@ class NatsConnection implements Connection {
         }
     }
 
-    // tls is the SSL context of the attempt, read when the server was dialed; null when the attempt does not use TLS
-    protected void tryToConnect(NatsUri cur, NatsUri resolved, long now, @Nullable SSLContext tls) {
+    protected void tryToConnect(NatsUri cur, NatsUri resolved, long now) {
         clearCurrentServer();
         connectingServer = cur; // the origin of discovered servers in the initial INFO, before currentServer is set
 
@@ -1073,6 +1083,13 @@ class NatsConnection implements Connection {
             cleanUpPongQueue();
 
             timeoutNanos = timeCheck(end, "connecting data port");
+            // TLS is read here, when the server is dialed, since setServers can turn it on after the server was handed
+            // out: from then on nothing is dialed in plaintext, and a ws:// server, never upgraded, fails its attempt
+            SSLContext tls = tlsContextForAttempt();
+            String rejection = rejectionReason(cur);
+            if (rejection != null) {
+                throw new IOException("The server " + cur.toRedactedString() + " is not dialed: " + rejection);
+            }
             // the reader and writer of the connection before have stopped: an INFO handled from here on came on the
             // transport of this attempt
             attemptTlsContext = tls;
@@ -2835,6 +2852,81 @@ class NatsConnection implements Connection {
     @NonNull
     public Collection<String> getServers() {
         return serverPool.getServerList();
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    @Override
+    public void setServers(@NonNull Collection<String> servers) {
+        // every check runs before the pool is called, so a refused call leaves the pool and the TLS state alone
+        if (isClosing() || isClosed()) {
+            throw new IllegalStateException("Connection is Closed");
+        }
+        if (servers == null) {
+            throw new IllegalArgumentException("The servers cannot be null");
+        }
+        // parsed as Options.Builder.servers parses them, except that a blank entry is skipped, where the options refuse
+        // one of whitespace only; the error names the url with its credentials hidden, as strictly as a url that does
+        // not parse calls for
+        List<NatsUri> parsed = new ArrayList<>();
+        boolean asksForTls = false;
+        for (String server : servers) {
+            if (server == null || server.trim().isEmpty()) {
+                continue;
+            }
+            String url = server.trim();
+            try {
+                NatsUri nuri = new NatsUri(url);
+                if (!parsed.contains(nuri)) {
+                    parsed.add(nuri);
+                    asksForTls |= asksForTls(nuri.getScheme());
+                }
+            }
+            catch (URISyntaxException e) {
+                String redacted = NatsUri.redactUnparseable(url);
+                throw new IllegalArgumentException(e.getReason() + ": " + redacted,
+                    new URISyntaxException(redacted, e.getReason()));
+            }
+        }
+        if (parsed.isEmpty()) {
+            throw new IllegalArgumentException("No servers were given: every entry is null or blank");
+        }
+
+        // The checks against the TLS state, the replacement and the TLS change are one step under serverLock, which
+        // the connect loops hold to take a server and check it
+        serverLock.lock();
+        try {
+            boolean tlsOn = isTlsOn();
+            for (NatsUri nuri : parsed) {
+                String scheme = nuri.getScheme();
+                if (WEBSOCKET_PROTOCOL.equals(scheme) && (tlsOn || asksForTls)) {
+                    throw new IllegalArgumentException("The server " + nuri.toRedactedString() + " is a plain"
+                        + " websocket, which is never upgraded to TLS, and "
+                        + (tlsOn ? "the connection uses TLS" : "a tls:// or wss:// url among the servers turns TLS on")
+                        + ". Use wss:// for that server.");
+                }
+                if (OPENTLS_PROTOCOL.equals(scheme) && tlsContext == null) {
+                    throw new IllegalArgumentException("The server " + nuri.toRedactedString() + " is an opentls://"
+                        + " url, and the connection has no SSL context: a url never creates the trust-all one. Set"
+                        + " opentls() in the options, or provide an SSLContext.");
+                }
+            }
+            Set<String> hosts = new HashSet<>(optionHosts);
+            for (NatsUri nuri : parsed) {
+                hosts.add(nuri.getHost().toLowerCase());
+            }
+            // the pool first: one that throws, as a pool that does not implement the method does, leaves the trusted
+            // hosts and the TLS state as they were
+            serverPool.replaceServers(parsed);
+            configuredHosts = Collections.unmodifiableSet(hosts);
+            if (asksForTls) {
+                turnTlsOn(); // a tls:// or wss:// url of the new list turns TLS on, for good
+            }
+        }
+        finally {
+            serverLock.unlock();
+        }
     }
 
     // the name lookups in flight, one per server: a lookup the connection gave up on stays here until it returns, and

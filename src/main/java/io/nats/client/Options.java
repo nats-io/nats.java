@@ -1367,8 +1367,10 @@ public class Options {
                         }
                     }
                     catch (URISyntaxException e) {
-                        // the url with its credentials hidden: this error is the one that gets pasted into a ticket
-                        String redacted = NatsUri.redactUrl(s.trim());
+                        // the url with its credentials hidden: this error is the one that gets pasted into a ticket.
+                        // A url that does not parse may hold a password with a character that ends a url's authority,
+                        // so it is hidden up to its last @
+                        String redacted = NatsUri.redactUnparseable(s.trim());
                         throw new IllegalArgumentException(e.getReason() + ": " + redacted, new URISyntaxException(redacted, e.getReason()));
                     }
                 }
@@ -1720,7 +1722,8 @@ public class Options {
          * reconnecting past the limit. The counts accumulate across the reconnects of a connection, since a
          * successful connect resets the server it connected to only: a server that is down during several partial
          * outages reaches the limit without a full outage, and a server that left at its limit, configured or
-         * discovered, stays out while the connection lasts.</p>
+         * discovered, stays out while the connection lasts, unless {@link Connection#setServers} names it again, which
+         * starts it at zero.</p>
          *
          * <p>This library has a slight difference from some NATS clients, if you set the maxReconnects to zero
          * there will not be any reconnect attempts, regardless of the number of known servers.</p>
