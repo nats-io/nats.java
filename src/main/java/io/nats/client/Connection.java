@@ -567,18 +567,24 @@ public interface Connection extends AutoCloseable {
      * is on, a {@code ws://} url is refused and a {@code ws://} server is not dialed, since a plain websocket is never
      * upgraded to TLS; use {@code wss://}. An {@code opentls://} url is refused when the connection has no SSL context,
      * since a url never creates the trust-all context.</p>
-     * <p>Only the pool the client creates can be replaced. When the options set a {@link ServerPool}, change that
-     * pool, which {@code getOptions().getServerPool()} returns. Null and blank entries are skipped, and so is a url
-     * given twice. Of two urls with the same host and port, under different schemes or with different user info, one
-     * is dropped, as for the servers of the options: a secure url takes the place of one given before it, and
-     * otherwise the one given first stays. A call that throws changes nothing.</p>
+     * <p>Null and blank entries are skipped, and so is a url given twice. Of two urls with the same host and port,
+     * under different schemes or with different user info, one is dropped, as for the servers of the options: a secure
+     * url takes the place of one given before it, and otherwise the one given first stays. A call that throws changes
+     * nothing.</p>
+     * <p>When the options set a {@link ServerPool}, the call replaces the servers of that pool, through
+     * {@link ServerPool#replaceServers}. A pool written from scratch decides itself about the order, the counts and
+     * two urls with the same host and port. A pool set in the options is shared by every connection made from them, so
+     * the servers are replaced for all of them. TLS and the hosts whose names are trusted belong to each connection, so
+     * give a list with a {@code tls://} or {@code wss://} url to each of them; one that is not given it can skip those
+     * servers and close. A connection made from the options later initializes the pool again, which adds the servers of
+     * the options back to a {@code NatsServerPool}.</p>
      * @param servers the server urls, one url per entry
      * @throws IllegalStateException if the connection is closed or closing
      * @throws IllegalArgumentException if no server is given, a url does not parse, a {@code ws://} url is given while
      * the connection uses TLS or next to a {@code tls://} or {@code wss://} url, or an {@code opentls://} url is given
      * while the connection has no SSL context
-     * @throws UnsupportedOperationException if the options set a {@link ServerPool}, or if this connection does not
-     * support replacing its servers
+     * @throws UnsupportedOperationException if the options set a {@link ServerPool} that does not implement
+     * {@link ServerPool#replaceServers}, or if this connection does not support replacing its servers
      */
     default void setServers(@NonNull Collection<String> servers) {
         throw new UnsupportedOperationException(getClass().getName() + " does not support replacing its servers");

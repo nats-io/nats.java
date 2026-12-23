@@ -18,8 +18,10 @@ import io.nats.client.ConnectionListener.Events;
 import io.nats.client.Nats;
 import io.nats.client.NatsTestServer;
 import io.nats.client.Options;
+import io.nats.client.ServerPool;
 import io.nats.client.Subscription;
 import io.nats.client.impl.ServerPoolTlsTests.RecordingDataPort;
+import io.nats.client.impl.ServerPoolTlsTests.ScratchPool;
 import io.nats.client.support.NatsUri;
 import io.nats.client.support.ssl.SslTestingHelper;
 import org.jspecify.annotations.NonNull;
@@ -33,6 +35,7 @@ import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -578,33 +581,150 @@ public class SetServersTests {
         }
     }
 
+    // ---------------------------------------------------------------------------------------------------------------
+    // a pool set in the options
+    // ---------------------------------------------------------------------------------------------------------------
+
+    /** the default pool with one method overridden: it records the servers the connection connected to */
+    static class RecordingPool extends NatsServerPool {
+        final List<String> connected = new CopyOnWriteArrayList<>();
+
+        @Override
+        public void connectSucceeded(@NonNull NatsUri nuri) {
+            connected.add(nuri.toString());
+            super.connectSucceeded(nuri);
+        }
+    }
+
+    /** a pool written from scratch that implements replaceServers, and records the servers it is given */
+    static class ReplaceableScratchPool extends ScratchPool {
+        final List<List<NatsUri>> given = new CopyOnWriteArrayList<>();
+
+        ReplaceableScratchPool(String... urls) throws URISyntaxException {
+            super(urls);
+        }
+
+        @Override
+        public void replaceServers(@NonNull List<@NonNull NatsUri> servers) {
+            given.add(new ArrayList<>(servers));
+            replace(servers.toArray(new NatsUri[0]));
+        }
+    }
+
+    /** a pool whose replaceServers throws */
+    static class ThrowingPool extends NatsServerPool {
+        final RuntimeException failure = new IllegalArgumentException("not these servers");
+
+        @Override
+        public void replaceServers(@NonNull List<@NonNull NatsUri> servers) {
+            throw failure;
+        }
+    }
+
     @Test
-    public void testAPoolSetInTheOptionsIsTheApplicationsToChange() throws Exception {
-        try (NatsTestServer ts = new NatsTestServer()) {
-            // by the builder
-            ListenerForTesting listener = new ListenerForTesting();
-            Options byBuilder = options(listener, ts.getURI()).serverPool(new NatsServerPool()).build();
-            // by the properties' pool class
+    public void testANatsServerPoolSetInTheOptions() throws Exception {
+        try (NatsTestServer s1 = new NatsTestServer();
+             NatsTestServer s2 = new NatsTestServer()) {
+            // by the builder, by the properties' pool class, and a subclass
             Properties props = new Properties();
             props.setProperty(Options.PROP_SERVERS_POOL_IMPLEMENTATION_CLASS_PREFERRED, NatsServerPool.class.getName());
-            Options byProperties = new Options.Builder(props).server(ts.getURI()).build();
-            assertNotNull(byProperties.getServerPool());
+            RecordingPool subclass = new RecordingPool();
+            List<Options> allOptions = Arrays.asList(
+                options(new ListenerForTesting(), s1.getURI()).serverPool(new NatsServerPool()).build(),
+                new Options.Builder(props).server(s1.getURI()).build(),
+                options(new ListenerForTesting(), s1.getURI()).serverPool(subclass).build());
 
-            for (Options options : Arrays.asList(byBuilder, byProperties)) {
-                Connection nc = Nats.connect(options);
-                try {
-                    UnsupportedOperationException e = assertRefused(nc, UnsupportedOperationException.class,
-                        Collections.singletonList(ts.getURI()));
-                    assertTrue(e.getMessage().contains("getOptions().getServerPool()"), e.getMessage());
-                    assertEquals(Connection.Status.CONNECTED, nc.getStatus());
+            for (Options options : allOptions) {
+                try (Connection nc = Nats.connect(options)) {
+                    assertNotNull(options.getServerPool());
+                    Subscription sub = nc.subscribe("set.servers.options.pool");
+                    nc.setServers(Collections.singletonList(s2.getURI()));
+                    assertEquals(Collections.singletonList(s2.getURI()), new ArrayList<>(nc.getServers()));
+                    assertEquals(Collections.singletonList(s2.getURI()), options.getServerPool().getServerList());
+                    assertEquals(s1.getURI(), nc.getConnectedUrl(), "no reconnect");
+                    nc.forceReconnect();
+                    assertEquals(s2.getURI(), nc.getConnectedUrl());
+                    assertSubscriptionWorks(nc, sub);
                 }
-                finally {
-                    nc.close();
+            }
+            assertEquals(Arrays.asList(s1.getURI(), s2.getURI()), subclass.connected, "the subclass stays in use");
+        }
+    }
+
+    @Test
+    public void testAPoolWrittenFromScratchThatReplacesItsServers() throws Exception {
+        try (NatsTestServer plain = new NatsTestServer();
+             NatsTestServer ts = new NatsTestServer(TLS_CONF, false)) {
+            withDefaultContext(() -> {
+                ReplaceableScratchPool pool = new ReplaceableScratchPool(plain.getURI());
+                Options options = options(new ListenerForTesting(), plain.getURI()).serverPool(pool).build();
+                try (Connection nc = Nats.connect(options)) {
+                    NatsConnection conn = (NatsConnection) nc;
+                    Subscription sub = nc.subscribe("set.servers.scratch.pool");
+                    assertFalse(conn.isTlsOn());
+                    // the pool gets the servers parsed, each url once, without the blank entries
+                    String other = "nats://localhost:" + ts.getNatsPort();
+                    nc.setServers(Arrays.asList(" " + tlsUrl(ts) + " ", null, "", other, tlsUrl(ts)));
+                    assertEquals(Collections.singletonList(Arrays.asList(new NatsUri(tlsUrl(ts)), new NatsUri(other))),
+                        pool.given);
+                    assertEquals(Arrays.asList(tlsUrl(ts), other), new ArrayList<>(nc.getServers()));
+                    assertTrue(conn.isTlsOn(), "the tls:// url turned TLS on with the call");
+
+                    nc.forceReconnect();
+                    assertEquals(tlsUrl(ts), nc.getConnectedUrl());
+                    assertSubscriptionWorks(nc, sub);
                 }
-                // closed, the connection says so first
-                IllegalStateException closed = assertRefused(nc, IllegalStateException.class,
-                    Collections.singletonList(ts.getURI()));
-                assertEquals("Connection is Closed", closed.getMessage());
+            });
+        }
+    }
+
+    @Test
+    public void testAPoolThatDoesNotReplaceItsServersLeavesTheConnectionAsItWas() throws Exception {
+        // One pool does not implement replaceServers, the other throws from it. The list given would turn TLS on and
+        // make learned.test a trusted host. A connection that is never connected is asked
+        String configured = "nats://configured.test:4222";
+        NatsUri learned = new NatsUri("tls://learned.test:4222");
+        ScratchPool without = new ScratchPool(configured);
+        ThrowingPool throwing = new ThrowingPool();
+        for (ServerPool pool : Arrays.asList(without, throwing)) {
+            NatsConnection nc = new NatsConnection(
+                new Options.Builder().server(configured).serverPool(pool).build());
+            try {
+                nc.recordDiscovered(Collections.singletonList("learned.test:4222"), false);
+                assertFalse(nc.isTlsOn());
+                RuntimeException e = assertRefused(nc, RuntimeException.class,
+                    Collections.singletonList(learned.toString()));
+                if (pool == throwing) {
+                    assertSame(throwing.failure, e);
+                }
+                else {
+                    assertInstanceOf(UnsupportedOperationException.class, e);
+                    assertTrue(e.getMessage().contains(ScratchPool.class.getName()), e.getMessage());
+                    assertTrue(e.getMessage().contains("ServerPool.replaceServers"), e.getMessage());
+                }
+                nc.turnTlsOnFromPool(new NatsUri("tls://other.test:4222")); // a host is skipped under TLS only
+                assertEquals(NatsConnection.LEARNED_WITHOUT_TLS, nc.skipReason(learned), "not a trusted host");
+            }
+            finally {
+                nc.close();
+            }
+        }
+    }
+
+    @Test
+    public void testConnectionsThatShareAPoolAllGetTheNewServers() throws Exception {
+        try (NatsTestServer s1 = new NatsTestServer();
+             NatsTestServer s2 = new NatsTestServer()) {
+            Options options = options(new ListenerForTesting(), s1.getURI()).serverPool(new NatsServerPool()).build();
+            try (Connection nc1 = Nats.connect(options);
+                 Connection nc2 = Nats.connect(options)) {
+                nc1.setServers(Collections.singletonList(s2.getURI()));
+                for (Connection nc : Arrays.asList(nc1, nc2)) {
+                    assertEquals(Collections.singletonList(s2.getURI()), new ArrayList<>(nc.getServers()));
+                    assertEquals(s1.getURI(), nc.getConnectedUrl(), "no reconnect");
+                    nc.forceReconnect();
+                    assertEquals(s2.getURI(), nc.getConnectedUrl());
+                }
             }
         }
     }

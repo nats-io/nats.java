@@ -80,7 +80,8 @@ public interface ServerPool {
      * certificate would be verified against came without TLS as well: a host name, an ip address with no name to
      * inherit, or an ip address whose inherited name was itself learned without TLS. An ip address that inherited the
      * name of a configured server is dialed and verified against that name, and a server whose host is the host of a
-     * server in the connection's options is dialed. A skipped server is reported through
+     * server in the connection's options, or in the list last given to its {@link Connection#setServers}, is dialed. A
+     * skipped server is reported through
      * {@link ErrorListener#discoveredServerSkipped(Connection, String, String)} and is not rejected: the pool may keep
      * it, and it becomes usable once an INFO that arrives over TLS names it. A report over TLS is permanent: the
      * server gains TLS, and no later INFO without TLS, on any connection of the pool, takes it away. Any SSL context
@@ -94,6 +95,23 @@ public interface ServerPool {
      */
     default boolean acceptDiscoveredUrls(@NonNull List<@NonNull String> discoveredServers, @Nullable NatsUri origin) {
         return acceptDiscoveredUrls(discoveredServers);
+    }
+
+    /**
+     * Replace every server of the pool, the discovered ones included, with the given ones. The connection calls this
+     * when the application calls {@link Connection#setServers}, after it has checked the servers. The next
+     * {@link #nextServer()} hands out a server of the new list.
+     * <p>This method, {@link #peekNextServer()}, {@link #nextServer()} and {@link #getServerList()} are called under a
+     * lock of the connection: do not block in them, and do not call {@code setServers} while holding a lock they take.
+     * The call comes on the thread that called {@code setServers}, while other threads can be in other methods of the
+     * pool.</p>
+     * <p>An exception thrown here is thrown by {@code setServers} and leaves the connection as it was; throw before
+     * the pool changes. The default implementation throws {@link UnsupportedOperationException}.</p>
+     * @param servers the servers, parsed, at least one. Each url is there once, but two can have the same host and port
+     */
+    default void replaceServers(@NonNull List<@NonNull NatsUri> servers) {
+        throw new UnsupportedOperationException("The server pool " + getClass().getName()
+            + " does not support replacing its servers: implement ServerPool.replaceServers in it");
     }
 
     /**

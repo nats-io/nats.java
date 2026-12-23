@@ -257,8 +257,6 @@ class NatsConnection implements Connection {
     protected final boolean advancedTracking;
 
     protected final ServerPool serverPool;
-    // the pool the client created, when the options set none: the only one setServers replaces the servers of
-    private final NatsServerPool ownPool;
     protected final DispatcherFactory dispatcherFactory;
     protected final @NonNull CancelAction cancelAction;
 
@@ -353,8 +351,7 @@ class NatsConnection implements Connection {
         optionHosts = Collections.unmodifiableSet(hosts);
         configuredHosts = optionHosts;
 
-        ownPool = options.getServerPool() == null ? new NatsServerPool() : null;
-        serverPool = ownPool == null ? options.getServerPool() : ownPool;
+        serverPool = options.getServerPool() == null ? new NatsServerPool() : options.getServerPool();
         serverPool.initialize(options);
         learnedWithoutTls = learnedWithoutTlsFor(serverPool);
         dispatcherFactory = options.getDispatcherFactory() == null ? new DispatcherFactory() : options.getDispatcherFactory();
@@ -2862,14 +2859,9 @@ class NatsConnection implements Connection {
      */
     @Override
     public void setServers(@NonNull Collection<String> servers) {
-        // every check runs before anything changes, so a call that throws leaves the pool and the TLS state alone
+        // every check runs before the pool is called, so a refused call leaves the pool and the TLS state alone
         if (isClosing() || isClosed()) {
             throw new IllegalStateException("Connection is Closed");
-        }
-        if (ownPool == null) {
-            throw new UnsupportedOperationException("setServers replaces the servers of the pool the client creates,"
-                + " and the options of this connection set a ServerPool: change that pool, which"
-                + " getOptions().getServerPool() returns");
         }
         if (servers == null) {
             throw new IllegalArgumentException("The servers cannot be null");
@@ -2924,8 +2916,10 @@ class NatsConnection implements Connection {
             for (NatsUri nuri : parsed) {
                 hosts.add(nuri.getHost().toLowerCase());
             }
+            // the pool first: one that throws, as a pool that does not implement the method does, leaves the trusted
+            // hosts and the TLS state as they were
+            serverPool.replaceServers(parsed);
             configuredHosts = Collections.unmodifiableSet(hosts);
-            ownPool.replaceServers(parsed);
             if (asksForTls) {
                 turnTlsOn(); // a tls:// or wss:// url of the new list turns TLS on, for good
             }

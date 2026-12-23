@@ -596,7 +596,9 @@ nc.forceReconnect(); // optional: move to the new servers now
 * An attempt already under way, or a server already taken during a wait, can still dial a server the new list leaves out, and a wait in progress is not shortened.
 * A list replaced with new urls on every failed attempt keeps the first connect, or a round of a reconnect, going.
 * A `tls://` or `wss://` url turns TLS on for the connection for good, with `SSLContext.getDefault()` when the options have no SSLContext. Every dial made after the call uses TLS; once TLS is on, a `ws://` url is refused and a `ws://` server is not dialed; use `wss://`. An attempt that has dialed, or is about to dial, when the call is made goes on without TLS, its CONNECT included, and the connection it makes stays, as one made before the call does.
-* A call that throws changes nothing. `setServers()` replaces the servers of the pool the client creates: when the options set a `ServerPool`, it throws `UnsupportedOperationException`, and the application changes its own pool, which `getOptions().getServerPool()` returns.
+* When the options set a `ServerPool`, `setServers()` replaces the servers of that pool, through its `replaceServers()`. A subclass of `NatsServerPool` inherits the method, and overrides it when it keeps a server list of its own. A pool written from scratch implements it, otherwise `setServers()` throws `UnsupportedOperationException`.
+* A pool set in the options is shared by every connection made from them, so the servers are replaced for all of them. Give a list with a `tls://` or `wss://` url to each of those connections: TLS and the hosts whose names are trusted belong to the connection, and one that is not given the list can skip those servers and close. A connection made from the options later initializes the pool again, which adds the servers of the options back to a `NatsServerPool`.
+* A call that throws changes nothing.
 
 ## Connection Options
 

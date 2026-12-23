@@ -105,16 +105,19 @@ public class NatsServerPool implements ServerPool {
     }
 
     /**
-     * Replaces every server of the pool, discovered ones included, with the given ones, for the connection that
-     * created this pool, see {@code Connection.setServers}. Each is a configured server, as if it had been in the
-     * options: a later INFO does not prune it. A server given under exactly the url of a server in the list, as
-     * {@link NatsUri#equals(Object)} compares them, keeps its count of failed attempts; its entry is built from the
-     * given url, so it keeps no name or user info it inherited. Any other server starts at zero. The counts kept for
-     * servers that left the list and the record of rejected servers are forgotten. The list is then prepared as at
-     * {@link #initialize(Options)}: shuffled unless the options say not to, with the last connected server last.
-     * @param servers the servers, at least one
+     * Replaces every server of the pool, discovered ones included, with the given ones, see
+     * {@code Connection.setServers}.
+     * <p>Each server given is a configured server, as if it had been in the options: a later INFO does not prune it.
+     * Of two with the same host and port, one is kept, as at {@link #initialize(Options)}. A server given under
+     * exactly the url of a server in the list, as {@link NatsUri#equals(Object)} compares them, keeps its count of
+     * failed attempts; its entry is built from the given url, so it keeps no name or user info it inherited. Any other
+     * server starts at zero. The counts kept for servers that left the list and the record of rejected servers are
+     * forgotten. The list is then prepared as at {@link #initialize(Options)}: shuffled unless the options say not to,
+     * with the last connected server last.</p>
+     * <p>A subclass that keeps a server list of its own overrides this method too.</p>
      */
-    void replaceServers(@NonNull List<@NonNull NatsUri> servers) {
+    @Override
+    public void replaceServers(@NonNull List<@NonNull NatsUri> servers) {
         listLock.lock();
         try {
             defaultScheme = null;
