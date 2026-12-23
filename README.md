@@ -213,6 +213,26 @@ rather than shrinking the general `executor`.
 
 ## Recent Version Notes
 
+### Version 2.28.0 forceReconnect waits on a reconnect that runs in the background
+
+Starting with 2.28.0, `forceReconnect()` runs the reconnect on the connection's executor, as the reconnect after a lost connection runs, and waits for it. The new `forceReconnectAsync()` starts the reconnect the same way and returns at once, with a `CompletableFuture<Void>` that completes once the client has reconnected, or exceptionally with an `IOException` if the reconnect ends without a connection.
+
+```Java
+nc.forceReconnect();                                  // waits until reconnected, or throws IOException
+CompletableFuture<Void> f = nc.forceReconnectAsync(); // returns at once
+```
+
+What you may notice:
+
+1. `forceReconnect()` still returns once the client has reconnected and sent its subscriptions again. When the reconnect ends with the connection closed, as when every server has had the attempts `maxReconnects` allows or `close()` is called during the reconnect, it now throws an `IOException`; before, it returned normally. On a closed connection it throws an `IOException` too.
+2. With `maxReconnects(-1)` and no server reachable, `forceReconnect()` waits until a server is reachable or the connection is closed, which can be forever. Use `forceReconnectAsync()` to go on without waiting.
+3. An interrupt of the thread waiting in `forceReconnect()` makes it throw `InterruptedException`, and the reconnect goes on until it reconnects or the connection closes. Cancelling the future of `forceReconnectAsync()` does not stop the reconnect either.
+4. A call made while the connection connects or reconnects, after a lost connection or because of another call, starts no other reconnect, and its `ForceReconnectOptions` are not used: it waits on the reconnect under way, and cuts short that one's wait before its next round of attempts. Before, such a call returned at once and did nothing. A `forceReconnect()` call from a `ConnectionListener` or an `ErrorListener` blocks the thread that delivers the connection's events until the reconnect ends, so listeners should use `forceReconnectAsync()`.
+5. The flush that `ForceReconnectOptions` asks for runs on the connection's executor, as part of the reconnect, before the socket is closed.
+6. During a forced reconnect, a `ServerPool` or a `ReconnectDelayHandler` is called on a thread of the connection's executor, not on the thread that called `forceReconnect()`. A `forceReconnect()` call made from one of them returns at once, since it runs on the thread of the reconnect. A `RuntimeException` thrown inside a forced reconnect, by a custom `ServerPool` or `ReconnectDelayHandler` for example, now comes out of `forceReconnect()` as the cause of an `IOException`, and fails the future of `forceReconnectAsync()` the same way; before, `forceReconnect()` threw it as it was.
+7. A connect with reconnect on connect runs its reconnect on the calling thread, as before. The wait between its rounds no longer ignores an interrupt: an interrupt during the wait ends the connect with `InterruptedException`, as one during a name lookup already did. A connect that ends with `InterruptedException` now closes the connection it was making, which releases its executors; before, that connection was left open.
+8. A `Connection` implemented outside the client, such as a mock, gets a default `forceReconnectAsync()` that calls its `forceReconnect()` on the calling thread and returns a future completed with the outcome.
+
 ### Version 2.27.1 A tls or wss url from a server pool turns TLS on
 
 Starting with 2.27.1, a `tls://` or `wss://` url that a custom `ServerPool` hands out turns TLS on for the connection. Before, when the options had no SSLContext, such a url was dialed in plaintext, credentials included. Now, when the pool hands out a `tls` or `wss` url, or holds one in `getServerList()`, the connection uses TLS with `SSLContext.getDefault()`, certificate verification on, for that attempt and every later one, to every server. Nothing turns it off. A connection whose options have an SSLContext keeps it for every server, as before.
@@ -342,6 +362,7 @@ There is are new `Connection` interface apis:
 * `void forceReconnect(ForceReconnectOptions options) throws IOException, InterruptedException;`
 
 If you call `forceReconnect`, your connection will be immediately closed and the reconnect logic will be executed.
+Starting with 2.28.0 the reconnect runs on the connection's executor, `forceReconnect` waits for it and throws an `IOException` if it ends with the connection closed, and `forceReconnectAsync` does not wait; see [Version 2.28.0](#version-2280-forcereconnect-waits-on-a-reconnect-that-runs-in-the-background).
 
 #### Reverse Proxy Support
 
@@ -583,17 +604,17 @@ Reconnection behavior is controlled via a few options. See the Javadoc for the O
 
 To replace the servers of a live connection, for example with servers learned from service discovery, call `setServers()` on the connection.
 The new list replaces every server, the discovered ones included, also when it is the same list again, and is used from the next connection attempt.
-The call does not reconnect: the connection stays on its current server, even one the new list leaves out, and that server's INFOs can add its cluster back as discovered servers. Call `forceReconnect()` to move to the new servers at once.
+The call does not reconnect: the connection stays on its current server, even one the new list leaves out, and that server's INFOs can add its cluster back as discovered servers. Call `forceReconnect()` to move to the new servers at once; it waits until the client has reconnected, and `forceReconnectAsync()` does not.
 
 ```Java
 nc.setServers(Arrays.asList("nats://serverThree:4222", "nats://serverFour:4222"));
-nc.forceReconnect(); // optional: move to the new servers now
+nc.forceReconnect(); // optional: move to the new servers now, and wait until reconnected
 ```
 
 * Each server given counts as a server given in the options: an INFO from the cluster does not remove it. Later INFOs add discovered servers again, unless `ignoreDiscoveredServers()` is set.
 * A server given under the url it already has keeps its count of failed attempts toward `maxReconnects`; any other server starts at zero.
 * The list is shuffled unless `noRandomize()` is set, with the server last connected to last.
-* An attempt already under way, or a server already taken during a wait, can still dial a server the new list leaves out, and a wait in progress is not shortened.
+* An attempt already under way, or a server already taken during a wait, can still dial a server the new list leaves out, and a wait in progress is not shortened by `setServers()`. A `forceReconnect()` call made during a reconnect cuts that wait short, and waits on the reconnect under way.
 * A list replaced with new urls on every failed attempt keeps the first connect, or a round of a reconnect, going.
 * A `tls://` or `wss://` url turns TLS on for the connection for good, with `SSLContext.getDefault()` when the options have no SSLContext. Every dial made after the call uses TLS; once TLS is on, a `ws://` url is refused and a `ws://` server is not dialed; use `wss://`. An attempt that has dialed, or is about to dial, when the call is made goes on without TLS, its CONNECT included, and the connection it makes stays, as one made before the call does.
 * When the options set a `ServerPool`, `setServers()` replaces the servers of that pool, through its `replaceServers()`. A subclass of `NatsServerPool` inherits the method, and overrides it when it keeps a server list of its own. A pool written from scratch implements it, otherwise `setServers()` throws `UnsupportedOperationException`.

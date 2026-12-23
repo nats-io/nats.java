@@ -211,7 +211,9 @@ class NatsConnection implements Connection {
     protected NatsUri currentServer;
     protected NatsUri connectingServer;
     protected NatsUri lastServer;
-    protected CompletableFuture<Boolean> reconnectWaiter;
+    // the wait between rounds waits on it; a forceReconnect call during a run completes it, which ends the wait in
+    // progress or the next one. Each run starts with a new one, see claimRun
+    protected volatile CompletableFuture<Boolean> reconnectWaiter;
     protected final ConcurrentHashMap<NatsUri, String> serverAuthErrors;
 
     protected NatsConnectionReader reader;
@@ -245,6 +247,13 @@ class NatsConnection implements Connection {
     // handleCommunicationIssue and drain)
     protected volatile boolean lostDuringDrain;
     protected final AtomicBoolean tryingToConnect;
+    // A connect, a reconnect after a lost connection and a forced reconnect each hold tryingToConnect while they run,
+    // so one runs at a time. The run that holds it has a future, completed when the run ends: normally when it ends
+    // connected, with an IOException otherwise. A forceReconnect call made during a run waits on that run's future.
+    // runFuture changes together with tryingToConnect, under runLock, see claimRun and endRun
+    private final ReentrantLock runLock = new ReentrantLock();
+    private CompletableFuture<Void> runFuture;
+    private volatile Thread runThread; // the thread a run is running on, which must not wait on its own future
 
     // these are not final so they can be nullified on close
     protected ExecutorService callbackExecutor;
@@ -382,13 +391,10 @@ class NatsConnection implements Connection {
 
     // Connect is only called after creation
     protected void connect(boolean reconnectOnConnect) throws InterruptedException, IOException {
-        if (tryingToConnect.compareAndSet(false, true)) {
-            try {
-                connectImpl(reconnectOnConnect);
-            }
-            finally {
-                tryingToConnect.set(false);
-            }
+        CompletableFuture<Void> run = claimRun();
+        if (run != null) {
+            // the type is given, since the javac of Java 8 infers Exception from the two exceptions connectImpl throws
+            this.<IOException>runClaimed(run, () -> connectImpl(reconnectOnConnect));
         }
     }
 
@@ -540,18 +546,160 @@ class NatsConnection implements Connection {
     }
 
     @Override
-    public void forceReconnect(ForceReconnectOptions options) throws IOException, InterruptedException {
-        if (tryingToConnect.compareAndSet(false, true)) {
-            try {
-                forceReconnectImpl(options == null ? ForceReconnectOptions.DEFAULT_INSTANCE : options);
-            }
-            finally {
-                tryingToConnect.set(false);
-            }
+    public void forceReconnect(@Nullable ForceReconnectOptions options) throws IOException, InterruptedException {
+        CompletableFuture<Void> run = forceReconnectRun(options);
+        if (Thread.currentThread() == runThread) {
+            return; // called from the run itself, as from a server pool, which waiting on the run would deadlock
+        }
+        try {
+            run.get(); // an interrupt ends this wait and not the run
+        }
+        catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            throw cause instanceof IOException ? (IOException) cause : new IOException(cause);
         }
     }
 
+    @Override
+    @NonNull
+    public CompletableFuture<Void> forceReconnectAsync() {
+        return forceReconnectAsync(ForceReconnectOptions.DEFAULT_INSTANCE);
+    }
+
+    @Override
+    @NonNull
+    public CompletableFuture<Void> forceReconnectAsync(@Nullable ForceReconnectOptions options) {
+        // the caller gets a future of its own: completing or cancelling it leaves the run's future, and the run, as
+        // they are
+        CompletableFuture<Void> run = forceReconnectRun(options);
+        CompletableFuture<Void> copy = new CompletableFuture<>();
+        run.whenComplete((v, t) -> {
+            if (t == null) {
+                copy.complete(null);
+            }
+            else {
+                copy.completeExceptionally(t);
+            }
+        });
+        return copy;
+    }
+
+    // The future of the run a forceReconnect call waits on: the run under way, whose wait between rounds the call cuts
+    // short, or a forced reconnect started on the executor. A closed or closing connection gives a future failed
+    // already
+    private CompletableFuture<Void> forceReconnectRun(@Nullable ForceReconnectOptions options) {
+        ForceReconnectOptions frOpts = options == null ? ForceReconnectOptions.DEFAULT_INSTANCE : options;
+        CompletableFuture<Void> run;
+        runLock.lock();
+        try {
+            if (isClosing() || isClosed()) {
+                CompletableFuture<Void> closed = new CompletableFuture<>();
+                closed.completeExceptionally(new IOException("The connection is closed."));
+                return closed;
+            }
+            run = runFuture;
+            if (run != null) {
+                reconnectWaiter.complete(Boolean.TRUE);
+                return run;
+            }
+            run = claimRun(); // free, since runFuture is null: tryingToConnect is not held
+        }
+        finally {
+            runLock.unlock();
+        }
+
+        final CompletableFuture<Void> started = run;
+        try {
+            executor.submit(() -> {
+                try {
+                    runClaimed(started, () -> forceReconnectImpl(frOpts));
+                }
+                catch (InterruptedException e) {
+                    // the executor is shutting down: the future has the outcome
+                    processException(e);
+                    Thread.currentThread().interrupt();
+                }
+            });
+        }
+        catch (RuntimeException e) {
+            // rejected by the executor, or the executor is gone since the connection closed: the run never starts
+            endRun(started, e);
+        }
+        catch (Error e) {
+            endRun(started, e);
+            throw e;
+        }
+        return started;
+    }
+
+    // A connect, a reconnect or a forced reconnect runs when it gets tryingToConnect from here, and its run has the
+    // future this returns. Null when another run holds tryingToConnect. The new run's waits are not cut short yet
+    private CompletableFuture<Void> claimRun() {
+        runLock.lock();
+        try {
+            if (!tryingToConnect.compareAndSet(false, true)) {
+                return null;
+            }
+            reconnectWaiter = new CompletableFuture<>();
+            runFuture = new CompletableFuture<>();
+            return runFuture;
+        }
+        finally {
+            runLock.unlock();
+        }
+    }
+
+    private interface RunBody<E extends Exception> {
+        void run() throws E, InterruptedException;
+    }
+
+    // Runs a claimed run on this thread and ends it, however the body ends
+    private <E extends Exception> void runClaimed(CompletableFuture<Void> run, RunBody<E> body)
+        throws E, InterruptedException {
+        runThread = Thread.currentThread();
+        Throwable failure = null;
+        try {
+            body.run();
+        }
+        catch (Throwable t) {
+            failure = t;
+            throw t;
+        }
+        finally {
+            endRun(run, failure);
+        }
+    }
+
+    // Releases tryingToConnect and completes the run's future: normally when the run ended connected, with an
+    // IOException otherwise. The outcome is read before the release, since the next run changes the status
+    private void endRun(CompletableFuture<Void> run, Throwable failure) {
+        IOException outcome = null;
+        if (failure != null || !isConnected()) {
+            String message = isClosed() ? "The connection is closed." : "The reconnect ended without a connection.";
+            outcome = failure instanceof IOException ? (IOException) failure : new IOException(message, failure);
+        }
+        runLock.lock();
+        try {
+            runThread = null;
+            runFuture = null;
+            tryingToConnect.set(false);
+        }
+        finally {
+            runLock.unlock();
+        }
+        if (outcome == null) {
+            run.complete(null);
+        }
+        else {
+            run.completeExceptionally(outcome);
+        }
+    }
+
+    // Runs on the executor, holding tryingToConnect
     protected void forceReconnectImpl(@NonNull ForceReconnectOptions frOpts) throws InterruptedException {
+        if (isClosing() || isClosed()) {
+            return; // close() came between the call and this run: the run ends with the connection closed
+        }
         if (frOpts.getFlushWait() != null) {
             try {
                 flush(frOpts.getFlushWait());
@@ -635,13 +783,9 @@ class NatsConnection implements Connection {
     }
 
     protected void reconnect() throws InterruptedException {
-        if (tryingToConnect.compareAndSet(false, true)) {
-            try {
-                reconnectImpl();
-            }
-            finally {
-                tryingToConnect.set(false);
-            }
+        CompletableFuture<Void> run = claimRun();
+        if (run != null) {
+            runClaimed(run, this::reconnectImpl);
         }
     }
 
@@ -720,6 +864,7 @@ class NatsConnection implements Connection {
             if (round.isEmpty()) {
                 if (options.reconnectDelayBehavior() == Options.ReconnectDelayBehavior.BeforeAllRounds) {
                     invokeReconnectDelayHandler(0);
+                    throwIfInterrupted();
                 }
             }
             else if (round.contains(cur)) {
@@ -728,6 +873,7 @@ class NatsConnection implements Connection {
                 // left the pool through its attempt limit or an INFO that pruned it (ADR-40, reconnect process)
                 round.clear();
                 invokeReconnectDelayHandler(++totalRounds);
+                throwIfInterrupted();
             }
             round.add(cur);
 
@@ -1416,18 +1562,16 @@ class NatsConnection implements Connection {
         // waiting on read/write threads
         final boolean reconnect = !drainLoss;
         executor.submit(() -> {
-            if (tryingToConnect.compareAndSet(false, true)) {
+            CompletableFuture<Void> run = claimRun();
+            if (run != null) {
                 try {
                     // any issue that brings us here is pretty serious
                     // so we are comfortable forcing the close
-                    this.closeSocket(reconnect, true);
+                    runClaimed(run, () -> this.closeSocket(reconnect, true));
                 }
                 catch (InterruptedException e) {
                     processException(e);
                     Thread.currentThread().interrupt();
-                }
-                finally {
-                    tryingToConnect.set(false);
                 }
             }
         });
@@ -1564,6 +1708,22 @@ class NatsConnection implements Connection {
         }
         finally {
             statusLock.unlock();
+        }
+
+        // a run in progress ends with the connection closed, and its waiters are released now rather than when the run
+        // gets to its end. The executor the client creates never queues a task, but an executor of the user's can hold
+        // a forced reconnect that has not started, for as long as it likes, or drop it on shutdown: its future
+        // completes here either way
+        CompletableFuture<Void> run;
+        runLock.lock();
+        try {
+            run = runFuture;
+        }
+        finally {
+            runLock.unlock();
+        }
+        if (run != null) {
+            run.completeExceptionally(new IOException("The connection is closed."));
         }
 
         callbackExecutor = null;
@@ -3215,21 +3375,48 @@ class NatsConnection implements Connection {
             }
         }
 
-        this.reconnectWaiter = new CompletableFuture<>();
-
+        // a forceReconnect call made during the run completed the waiter already, or completes it during the wait
+        CompletableFuture<Boolean> waiter = this.reconnectWaiter;
         long start = NatsSystemClock.nanoTime();
-        while (currentWaitNanos > 0 && !isDisconnectingOrClosed() && !isConnected() && !this.reconnectWaiter.isDone()) {
+        while (currentWaitNanos > 0 && !isDisconnectingOrClosed() && !isConnected() && !waiter.isDone()) {
             try {
-                this.reconnectWaiter.get(currentWaitNanos, TimeUnit.NANOSECONDS);
-            } catch (Exception exp) {
-                // ignore, try to loop again
+                waiter.get(currentWaitNanos, TimeUnit.NANOSECONDS);
+            }
+            catch (InterruptedException e) {
+                // the interrupt is kept, and the wait stops: waiting again would throw at once, round after round
+                Thread.currentThread().interrupt();
+                break;
+            }
+            catch (Exception exp) {
+                // the time is up, or close() cancelled the waiter: the loop decides
             }
             long now = NatsSystemClock.nanoTime();
             currentWaitNanos = currentWaitNanos - (now - start);
             start = now;
         }
 
-        this.reconnectWaiter.complete(Boolean.TRUE);
+        if (waiter.isDone()) {
+            // a call cuts one wait short: the next wait waits again
+            runLock.lock();
+            try {
+                if (reconnectWaiter == waiter) {
+                    reconnectWaiter = new CompletableFuture<>();
+                }
+            }
+            finally {
+                runLock.unlock();
+            }
+        }
+    }
+
+    // The wait between rounds keeps an interrupt of the thread that runs the reconnect. Without this the attempts would
+    // go on with every later wait skipped. The reconnect ends instead, as an interrupt during a name lookup ends it: on
+    // the executor such an interrupt comes from its shutdown, and on a connect with reconnect on connect, from its
+    // caller
+    private static void throwIfInterrupted() throws InterruptedException {
+        if (Thread.interrupted()) {
+            throw new InterruptedException("Interrupted while waiting to reconnect.");
+        }
     }
 
     protected ByteBuffer enlargeBuffer(ByteBuffer buffer) {

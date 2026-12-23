@@ -26,7 +26,13 @@ import java.io.IOException;
 public class NatsImpl {
     public static Connection createConnection(Options options, boolean reconnectOnConnect) throws IOException, InterruptedException {
         NatsConnection conn = new NatsConnection(options);
-        conn.connect(reconnectOnConnect);
+        try {
+            conn.connect(reconnectOnConnect);
+        }
+        catch (InterruptedException e) {
+            conn.close(); // the caller never gets the connection: its executors are released here
+            throw e;
+        }
         return conn;
     }
 

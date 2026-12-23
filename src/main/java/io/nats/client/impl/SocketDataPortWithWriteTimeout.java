@@ -57,16 +57,8 @@ public class SocketDataPortWithWriteTimeout extends SocketDataPort {
                 if (NatsSystemClock.nanoTime() > writeMustBeDoneBy.get()) {
                     writeWatchTask.shutdown(); // we don't need to repeat this, the connection is going to be closed
                     connection.notifyErrorListener((c, el) -> el.socketWriteTimeout(c));
-                    try {
-                        connection.forceReconnect(ForceReconnectOptions.FORCE_CLOSE_INSTANCE);
-                    }
-                    catch (IOException e) {
-                        // retry maybe?
-                    }
-                    catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        // This task is going to re-run anyway, so no point in throwing
-                    }
+                    // not waited on: the scheduler's thread is not held while the reconnect runs
+                    connection.forceReconnectAsync(ForceReconnectOptions.FORCE_CLOSE_INSTANCE);
                 }
             });
         if (closed) {
